@@ -155,10 +155,10 @@ static inline int cmp_bytes(const uint8_t *a, const uint8_t *b, size_t n) {
 static inline void derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
                               const uint8_t anonce[32], const uint8_t snonce[32], uint8_t ptk[48]) {
     uint8_t d[76];
-    const uint8_t *a1 = cmp_bytes(aa, spa, 6) < 0 ? aa : spa;
-    const uint8_t *a2 = cmp_bytes(aa, spa, 6) < 0 ? spa : aa;
-    const uint8_t *n1 = cmp_bytes(anonce, snonce, 32) < 0 ? anonce : snonce;
-    const uint8_t *n2 = cmp_bytes(anonce, snonce, 32) < 0 ? snonce : anonce;
+    const uint8_t *a1 = memcmp(aa, spa, 6) < 0 ? aa : spa;
+    const uint8_t *a2 = memcmp(aa, spa, 6) < 0 ? spa : aa;
+    const uint8_t *n1 = memcmp(anonce, snonce, 32) < 0 ? anonce : snonce;
+    const uint8_t *n2 = memcmp(anonce, snonce, 32) < 0 ? snonce : anonce;
     memcpy(d, a1, 6); memcpy(d + 6, a2, 6); memcpy(d + 12, n1, 32); memcpy(d + 44, n2, 32);
     prf(pmk, 32, "Pairwise key expansion", d, sizeof(d), ptk, 48);
 }

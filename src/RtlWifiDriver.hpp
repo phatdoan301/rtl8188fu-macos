@@ -92,7 +92,32 @@ class RtlWifiDriver : public IOEthernetController {
     rtl8188f::RtlLinkWatchdog fWatchdog;
     rtl8188f::RtlThermalTracker fThermal;
     rtl8188f::RtlPmkCache fPmkCache;
-    rtl8188f::RtlRxReorderWindow<mbuf_t> fRxReorder;
+    // Block Ack receive sessions, one per TID. An item is one MPDU: a chain of packets, or null if
+    // the MPDU carried nothing for the network stack (its sequence number must still be consumed).
+    static constexpr uint8_t kBaTids = 8;
+    struct RxBaSession {
+        bool     active;
+        uint8_t  token;
+        uint16_t startSeq;
+        uint16_t markedHead;     // head position when the gap timer was armed, 0xFFFF = nothing held
+    };
+    rtl8188f::RtlRxReorderWindow<mbuf_t> fRxReorder[kBaTids];
+    RxBaSession fBa[kBaTids];
+    rtl8188f::RxDupFilter fRxDup;
+    IOTimerEventSource *fReorderTimer;
+    bool     fReorderTimerArmed, fBaStatsDirty;
+    uint32_t fRxQueued;          // packets queued to the stack since the last flushInputQueue()
+    uint32_t fBaRequests, fBaAccepted, fBaDeclined, fBaEnded;
+    uint32_t fRxBaMpdus, fRxHeld, fRxGapTimeouts, fRxDuplicates;
+    void     handleBaAction(const uint8_t *f, uint32_t n);
+    IOReturn txMgmtAsync(const uint8_t *frame, uint16_t len, uint8_t rate);
+    void     deliverRx(mbuf_t chain);
+    void     dropRx(mbuf_t chain);
+    void     acceptMpdu(const uint8_t *f, bool isQos, mbuf_t chain);
+    void     armReorderTimer();
+    void     onReorderTimer(IOTimerEventSource *sender);
+    void     endBaSessions();
+    void     publishBaStats();
     IONetworkStats *fNetStats;
     bool     fIsEncrypted;
     int8_t   fApSecOffset;
@@ -130,6 +155,12 @@ class RtlWifiDriver : public IOEthernetController {
     uint8_t  *fTxFrame;
     uint8_t  fGtkCipher;
     uint32_t fNetTxPackets, fNetTxErrors, fNetRxPackets, fNetRxDropped;
+    // USB error recovery: completions only set flags, the watchdog does the blocking work
+    volatile bool fRxNeedsReset, fRxRefill, fTxNeedsReset, fTxHiNeedsReset;
+    bool     fRxIdle[rtl8188f::kRxRingSize];
+    uint32_t fRxRecoverRun, fTxRecoverRun;   // recoveries since the last successful transfer
+    void     kickWatchdog(uint32_t recoverRun);
+    void     recoverUsb();
     void     startRx();
     void     stopRx();
     void     submitRx(unsigned idx);
@@ -155,7 +186,12 @@ class RtlWifiDriver : public IOEthernetController {
     bool     fHavePmk, fHavePtk, fHaveMsg1, fStopOnMsg1, fStopOnMsg3, fNewMsg1;
     uint8_t  fApBssid[6];
     bool     fHaveAp, fApHasWmm, fStopOnAp, fStopOnAuth, fStopOnAssoc, fAuthOk, fAssocOk;
-    uint32_t fRecoverTick;
+    rtl8188f::RtlReconnectBackoff fReconnect;
+    bool     fWantLink;          // a link was established and the user has not ended it: keep reconnecting
+    uint32_t fUserEpoch;         // bumped by every user connect/disconnect request
+    void     enterRecovery();
+    bool     reinitHardware();
+    void     configureQueues();
     uint8_t  fApIes[640];
     uint16_t fApIeLen;
     uint16_t fApCap;

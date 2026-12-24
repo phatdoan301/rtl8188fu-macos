@@ -96,6 +96,122 @@ int main() {
     assert((rtl8188f::kRtl8188fHtCapIe[2] & 0x02) == 0); // 40MHz bit MUST be 0
     assert(rtl8188f::kRtl8188fHtCapIe[5] == 0xFF && rtl8188f::kRtl8188fHtCapIe[6] == 0x00);
 
+    // 10. TX descriptor: firmware picks the rate for normal data, fixed 6M only when asked
+    rtl8188f::TxDescParams tp{};
+    tp.frameLen = 100; tp.isQosData = true;
+    uint8_t desc[40];
+    rtl8188f::buildTxDesc40(desc, tp);
+    assert((rtl8188f::getLe32(desc + 12) & rtl8188f::kTxDw3UseRate) == 0);
+    assert(rtl8188f::getLe32(desc + 16) == 0x1F00u);
+    tp.useDriverRate = true; tp.driverRate = 0x04;
+    rtl8188f::buildTxDesc40(desc, tp);
+    assert((rtl8188f::getLe32(desc + 12) & rtl8188f::kTxDw3UseRate) != 0);
+    assert((rtl8188f::getLe32(desc + 16) & 0x7Fu) == 0x04);
+
+    // 11. Rate-control masks follow what the AP advertises
+    uint8_t nIes[10 + 6 + 28] = {1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24,
+                                 50, 4, 0x30, 0x48, 0x60, 0x6C, 45, 26, 0x2C, 0x00, 0x1B, 0xFF};
+    auto raN = rtl8188f::buildRaConfig(nIes, sizeof(nIes));
+    assert(raN.raid == 3 && raN.mask == 0x000FF005u && raN.shortGi);
+    auto raG = rtl8188f::buildRaConfig(nIes, 16);          // same AP without the HT element
+    assert(raG.raid == 6 && raG.mask == 0xFF5u && !raG.shortGi);
+    auto raB = rtl8188f::buildRaConfig(nIes, 0);
+    assert(raB.raid == 6 && raB.mask == 0xFF5u);
+    const uint8_t bIes[] = {1, 4, 0x82, 0x84, 0x8B, 0x96};
+    auto raBOnly = rtl8188f::buildRaConfig(bIes, sizeof(bIes));
+    assert(raBOnly.raid == 8 && raBOnly.mask == 0xFu);
+    const uint8_t cut[] = {1, 8, 0x82};                    // truncated element must be ignored
+    assert(rtl8188f::buildRaConfig(cut, sizeof(cut)).mask == 0xFF5u);
+    auto h2c = rtl8188f::buildH2cRaMask(0, false, raN);
+    assert(h2c.cmd == 0x00830040u && h2c.ext == 0x000FF005u && h2c.hasExt);
+    assert(!rtl8188f::buildH2cMediaStatus(true, 0).hasExt);
+
+    // 12. Reconnect backoff: never gives up, spaced 2, 4, 8, 15, 15 ticks
+    rtl8188f::RtlReconnectBackoff bo;
+    const int waits[] = {2, 4, 8, 15, 15};
+    for (int w : waits) {
+        for (int i = 1; i < w; ++i) assert(!bo.tick());
+        assert(bo.tick());
+        bo.onFailure();
+    }
+    bo.reset();
+    assert(!bo.tick() && bo.tick());
+
+    // 13. ADDBA request parsing and response
+    uint8_t req[33]{};
+    req[0] = 0xD0; req[24] = 3; req[25] = 0; req[26] = 7;
+    rtl8188f::putLe16(req + 27, 0x0002u | (5u << 2) | (256u << 6)); // immediate, TID 5, 256 buffers
+    rtl8188f::putLe16(req + 29, 100);
+    rtl8188f::putLe16(req + 31, 0x123u << 4);
+    auto ba = rtl8188f::parseBaAction(req, sizeof(req));
+    assert(ba.kind == rtl8188f::BaAction::kAddbaRequest && ba.token == 7 && ba.tid == 5);
+    assert(ba.immediate && ba.bufSize == 256 && ba.timeout == 100 && ba.startSeq == 0x123);
+    assert(rtl8188f::parseBaAction(req, 32).kind == rtl8188f::BaAction::kNone);   // truncated
+    uint8_t rsp[33];
+    assert(rtl8188f::buildAddbaResponse(rsp, sizeof(rsp), bssid, sta, ba, true) == 33);
+    assert(rsp[0] == 0xD0 && rsp[24] == 3 && rsp[25] == 1 && rsp[26] == 7);
+    assert(memcmp(rsp + 4, bssid, 6) == 0 && memcmp(rsp + 10, sta, 6) == 0);
+    assert(rtl8188f::getLe16(rsp + 27) == 0 && rtl8188f::getLe16(rsp + 29) == (0x0002u | (5u << 2) | (64u << 6)));
+    assert(rtl8188f::getLe16(rsp + 31) == 100);
+    rtl8188f::buildAddbaResponse(rsp, sizeof(rsp), bssid, sta, ba, false);
+    assert(rtl8188f::getLe16(rsp + 27) == 37);
+    uint8_t delba[30]{};
+    delba[0] = 0xD0; delba[24] = 3; delba[25] = 2;
+    rtl8188f::putLe16(delba + 26, static_cast<uint16_t>(0x0800u | (5u << 12)));
+    auto db = rtl8188f::parseBaAction(delba, sizeof(delba));
+    assert(db.kind == rtl8188f::BaAction::kDelba && db.tid == 5);
+
+    // 14. Reorder window driven the way the driver uses it
+    using Win = rtl8188f::RtlRxReorderWindow<int>;
+    std::vector<int> outv;
+    auto put = [&](int v) { outv.push_back(v); };
+    Win w; w.begin(100);
+    assert(w.insert(98, 98, put));                         // before the session: passed through
+    assert(w.insert(101, 101, put) && outv.size() == 1);   // 100 is missing: held
+    assert(!w.insert(98, 98, put));                        // session has started: old frames are dropped
+    assert(w.insert(100, 100, put));
+    assert((outv == std::vector<int>{98, 100, 101}));
+    w.insert(104, 104, put); w.insert(105, 105, put); w.insert(107, 107, put);
+    w.skipGap(put);                                        // 102 and 103 never come
+    assert((outv == std::vector<int>{98, 100, 101, 104, 105}) && w.storedCount() == 1 && w.headSeq() == 106);
+    outv.clear();
+    w.insert(1000, 1000, put);                             // jump far beyond one window
+    assert((outv == std::vector<int>{107}) && w.headSeq() == 1000 - 63);
+    w.skipGap(put);
+    assert(outv.back() == 1000 && w.headSeq() == 1001 && w.storedCount() == 0);
+    outv.clear();                                          // sender restarts numbering: recover, never go deaf
+    for (int i = 0; i < 40; ++i) w.insert(static_cast<uint16_t>(5 + i), 5 + i, put);
+    assert(outv.size() == 9 && outv.front() == 36 && outv.back() == 44);
+    outv.clear(); w.begin(4094);                           // wrap-around at 4096
+    for (int s : {4095, 1, 4094, 0}) w.insert(static_cast<uint16_t>(s), s, put);
+    assert((outv == std::vector<int>{4094, 4095, 0, 1}));
+
+    // Random shuffles inside the window with duplicates: every frame exactly once, in order
+    uint32_t rng = 1;
+    auto rnd = [&rng](uint32_t m) { rng = rng * 1103515245u + 12345u; return (rng >> 16) % m; };
+    for (int round = 0; round < 200; ++round) {
+        const int kN = 300, start = static_cast<int>(rnd(4096));
+        std::vector<int> order;
+        for (int i = 0; i < kN; ++i) order.push_back(i);
+        for (int b = 0; b + 32 <= kN; b += 32)
+            for (int i = 31; i > 0; --i) { int j = static_cast<int>(rnd(static_cast<uint32_t>(i + 1))); int t = order[b + i]; order[b + i] = order[b + j]; order[b + j] = t; }
+        outv.clear(); w.begin(static_cast<uint16_t>(start));
+        for (int i : order) {
+            w.insert(static_cast<uint16_t>((start + i) & 0xFFF), i, put);
+            if (rnd(5) == 0) assert(!w.insert(static_cast<uint16_t>((start + i) & 0xFFF), i, put));
+        }
+        assert(static_cast<int>(outv.size()) == kN && w.storedCount() == 0);
+        for (int i = 0; i < kN; ++i) assert(outv[static_cast<size_t>(i)] == i);
+    }
+
+    // 15. Duplicate filter outside Block Ack sessions
+    rtl8188f::RxDupFilter df; df.reset();
+    assert(!df.isDuplicate(0, true, 0x10));                // first sighting, even with the retry bit
+    assert(df.isDuplicate(0, true, 0x10));
+    assert(!df.isDuplicate(1, true, 0x10));                // other TID
+    assert(!df.isDuplicate(0, false, 0x10));               // no retry bit
+    assert(!df.isDuplicate(0, true, 0x20));
+
     std::printf("ALL V29 CLEAN + 1x1 HT CAP + RING-0 FUZZ HOSTTESTS PASSED!\n");
     return 0;
 }

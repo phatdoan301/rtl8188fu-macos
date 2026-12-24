@@ -14,14 +14,45 @@ class RtlRxReorderWindow {
 public:
     static constexpr uint16_t kWinSize = 64;
     static constexpr uint16_t kSeqMask = 0x0FFFu;
+    static constexpr uint16_t kMaxStaleRun = 32;
 
     void reset(uint16_t startSeq = 0) {
         fHeadSeq = startSeq & kSeqMask;
         fInitialized = false;
+        fAwaitStart = false;
+        fStaleRun = 0;
         fStoredCount = 0;
         fFlushCount = 0;
         for (uint16_t i = 0; i < kWinSize; ++i) { fOccupied[i] = false; fItems[i] = T{}; }
     }
+
+    // Begins a Block Ack session whose first sequence number is ssn. The window must be empty.
+    void begin(uint16_t ssn) {
+        reset(ssn);
+        fInitialized = true;
+        fAwaitStart  = true;
+    }
+
+    // Releases everything held and lets the next frame set the position again
+    template <typename EmitFn>
+    void rebase(EmitFn emit) {
+        flushAll(emit);
+        fInitialized = false;
+        fAwaitStart  = false;
+        fStaleRun    = 0;
+    }
+
+    // Gives up on the missing frames at the head and releases what follows them
+    template <typename EmitFn>
+    void skipGap(EmitFn emit) {
+        if (fStoredCount == 0) return;
+        fFlushCount++;
+        while (!fOccupied[fHeadSeq & (kWinSize - 1u)]) fHeadSeq = static_cast<uint16_t>((fHeadSeq + 1u) & kSeqMask);
+        fAwaitStart = false;
+        drainContiguous(emit);
+    }
+
+    uint16_t headSeq() const { return fHeadSeq; }
 
     static inline uint16_t seqDiff(uint16_t a, uint16_t b) {
         return static_cast<uint16_t>((a - b) & kSeqMask);
@@ -40,12 +71,25 @@ public:
         }
         uint16_t diff = seqDiff(seq, fHeadSeq);
         // Stale / duplicate behind window
-        if (diff >= 2048u) return false;
+        if (diff >= 2048u) {
+            if (fAwaitStart) { emit(item); return true; } // sent before the session started: not reordered
+            if (++fStaleRun < kMaxStaleRun) return false;
+            // A long run of "old" frames means the sender restarted its numbering: follow it
+            rebase(emit);
+            fInitialized = true;
+            fHeadSeq = static_cast<uint16_t>((seq + 1u) & kSeqMask);
+            emit(item);
+            return true;
+        }
+        fStaleRun   = 0;
+        fAwaitStart = false;
 
         // Ahead of window: advance head and flush older slots
         if (diff >= kWinSize) {
             uint16_t shift = static_cast<uint16_t>(diff - kWinSize + 1u);
             advanceAndFlush(shift, emit);
+            // advanceAndFlush() moves at most one window; after a larger jump every slot is empty
+            if (shift > kWinSize) fHeadSeq = static_cast<uint16_t>((seq - kWinSize + 1u) & kSeqMask);
             diff = seqDiff(seq, fHeadSeq);
         }
 
@@ -109,6 +153,8 @@ private:
     bool     fOccupied[kWinSize]{};
     uint16_t fHeadSeq     = 0;
     bool     fInitialized = false;
+    bool     fAwaitStart  = false;
+    uint16_t fStaleRun    = 0;
     uint32_t fStoredCount = 0;
     uint32_t fFlushCount  = 0;
 };
@@ -197,6 +243,25 @@ private:
     uint8_t fCurrentGain = 0x20;
     int32_t fRssiEwma    = -65;
     bool    fInitialized = false;
+};
+
+// Paces reconnect attempts, in watchdog ticks: 2, 4, 8, then every 15 (about 30 s)
+class RtlReconnectBackoff {
+public:
+    static constexpr uint32_t kFirstWait = 2;
+    static constexpr uint32_t kMaxWait   = 15;
+
+    void reset() { fWait = kFirstWait; fTicks = 0; }
+    bool tick() {
+        if (++fTicks < fWait) return false;
+        fTicks = 0;
+        return true;
+    }
+    void onFailure() { fWait = (fWait * 2 > kMaxWait) ? kMaxWait : fWait * 2; fTicks = 0; }
+
+private:
+    uint32_t fWait  = kFirstWait;
+    uint32_t fTicks = 0;
 };
 
 enum RtlRecoveryAction {

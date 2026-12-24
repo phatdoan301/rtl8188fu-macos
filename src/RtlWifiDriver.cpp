@@ -73,6 +73,29 @@ OSDefineMetaClassAndStructors(RtlWifiDriver, IOEthernetController)
 #define POLL_MAX_REG      500     // RTL8XXXU_MAX_REG_POLL
 #define POLL_MAX_FW       1000    // RTL8XXXU_FIRMWARE_POLL_MAX
 
+// A USB endpoint halts on any I/O error except a timeout and stays halted until clearStall()
+// (IOUSBHostPipe.h). Aborts, unplug and resource shortages do not halt it.
+static bool usbErrorHaltsPipe(IOReturn r) {
+    switch (r) {
+    case kIOReturnSuccess:
+    case kIOReturnAborted:
+    case kIOReturnTimeout:
+    case kIOReturnNoDevice:
+    case kIOReturnNotAttached:
+    case kIOReturnOffline:
+    case kIOReturnNotOpen:
+    case kIOReturnNotReady:
+    case kIOReturnNotPermitted:
+    case kIOReturnBadArgument:
+    case kIOReturnBusy:
+    case kIOReturnNoMemory:
+    case kIOReturnNoResources:
+        return false;
+    default:
+        return true;
+    }
+}
+
 // ---------- raw register access ----------
 
 IOReturn RtlWifiDriver::readReg(uint16_t reg, void *buf, uint16_t len) {
@@ -281,6 +304,7 @@ IOReturn RtlWifiDriver::startFirmware() {
         IODelay(100);
     }
     if (i == POLL_MAX_FW) return kIOReturnTimeout;
+    fH2cBox = 0;                              // restarted firmware reads the H2C mailboxes from box 0
     return kIOReturnSuccess;
 }
 
@@ -1044,7 +1068,11 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
         uint32_t got = 0;
         IOReturn r = fPipeIn->io(md, kBuf, got, 150);
         if (r == kIOReturnTimeout) { timeouts++; continue; }
-        if (r != kIOReturnSuccess) { other++; lastErr = (uint32_t)r; continue; }
+        if (r != kIOReturnSuccess) {
+            other++; lastErr = (uint32_t)r;
+            if (usbErrorHaltsPipe(r)) fPipeIn->clearStall(true);
+            continue;
+        }
         if (got < 24) { other++; continue; }
         ok++;
 
@@ -1252,7 +1280,7 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
                     uint16_t ki = (uint16_t)((buf[es + 5] << 8) | buf[es + 6]);
                     uint32_t flen = 4 + (uint32_t)((buf[es + 2] << 8) | buf[es + 3]);
                     if ((ki & 0x01C8u) == 0x0088u) {                            // message 1: ANonce and replay counter
-                        if (!fHaveMsg1 || memcmp(fAnonce, buf + es + 17, 32) != 0) {
+                        if (!fHaveMsg1 || memcmp(fAnonce, buf + es + 17, 32) != 0 || memcmp(fReplay, buf + es + 9, 8) !=0) {
                             memcpy(fAnonce, buf + es + 17, 32);    // a new ANonce: the router restarted the handshake
                             fNewMsg1 = true;
                         }
@@ -1346,6 +1374,7 @@ IOReturn RtlWifiDriver::txMgmt(const uint8_t *frame, uint16_t len, uint8_t rate,
     uint32_t fifoBefore = tag ? rd32(0x0204) : 0;
     uint32_t got = 0;
     IOReturn r = fPipeOut2->io(md, total, got, 500);
+    if (usbErrorHaltsPipe(r)) fPipeOut2->clearStall(true);
     md->release();
     if (tag) {
         char key[48];
@@ -1489,6 +1518,7 @@ IOReturn RtlWifiDriver::txDataSec(const uint8_t *frame, uint16_t len, uint8_t ra
 
     uint32_t got = 0;
     IOReturn r = fPipeOut3->io(md, total, got, 500);
+    if (usbErrorHaltsPipe(r)) fPipeOut3->clearStall(true);
     md->release();
     if (tag) {
         char key[48];
@@ -1730,9 +1760,9 @@ void RtlWifiDriver::installKeys(uint8_t gtkCipher, uint8_t gtkId, const uint8_t 
     setProperty("keys-installed", kOSBooleanTrue);
     fKeysUp = true;
     fDriverState = kRtlStateConnected;
-    // V29.2: Activate 8051 H2C firmware rate adaptation (MCS0-MCS7 + SGI) without orphaned ADDBA
+    // Turn on firmware rate adaptation, limited to the rates this AP supports
     sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
-    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, true));
+    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
     setProperty("sec-cfg-readback", (uint64_t)rd8(0x0680), 8);
     setProperty("cr-after-keys", (uint64_t)rd16(REG_CR), 16);
 }
@@ -1828,6 +1858,7 @@ void RtlWifiDriver::scanAll() {
             IOReturn r = fPipeIn->io(md, kBuf, got, 100);
             if (r == kIOReturnTimeout) { idle++; continue; }
             idle = 0;
+            if (usbErrorHaltsPipe(r)) fPipeIn->clearStall(true);
             if (r != kIOReturnSuccess || got < 24) continue;
 
             uint32_t d0 = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
@@ -1929,7 +1960,7 @@ void RtlWifiDriver::sendH2c(const rtl8188f::H2cCommand &cmd) {
         if ((rd8(rtl8188f::kRegHmetfr) & (1u << fH2cBox)) == 0) break;
         IODelay(100);
     }
-    wr32(static_cast<uint16_t>(rtl8188f::kRegHmeboxExt0 + 4u * fH2cBox), 0x000FFFFFu);
+    if (cmd.hasExt) wr32(static_cast<uint16_t>(rtl8188f::kRegHmeboxExt0 + 4u * fH2cBox), cmd.ext);
     wr32(static_cast<uint16_t>(rtl8188f::kRegHmebox0 + 4u * fH2cBox), cmd.cmd);
     fH2cBox = (fH2cBox + 1u) & 3u;
 }
@@ -1980,7 +2011,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     fDriverState = kRtlStateConnecting;
     fHaveAp = false;
     fHaveMsg1 = fHaveMsg3 = fNewMsg1 = false;
-    fRxReorder.reset(0);
+    endBaSessions();
 
     // Check cached channel from fScanList first for instant lock-on
     uint8_t cachedCh = 0;
@@ -2063,17 +2094,27 @@ bool RtlWifiDriver::connectToCurrentTarget() {
         fKeysUp = true;
         fDriverState = kRtlStateConnected;
         sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
-        sendH2c(rtl8188f::buildH2cRaMask(0, false, true));
+        sendH2c(rtl8188f::buildH2cRaMask(0, false, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
     }
 
     if (fKeysUp) {
         setBssidFilter(true);
         setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium(), 72200000ULL);
+        fWantLink = true;
+        fReconnect.reset();
         if (fNetifEnabled) startRx();
         return true;
     }
     fDriverState = kRtlStateDisconnected;
     return false;
+}
+
+// TX page reservation, queue mapping and FIFO boundary; needed after every power-on
+void RtlWifiDriver::configureQueues() {
+    configEndpoints((fPipeOut2 ? 1 : 0) + (fPipeOut3 ? 1 : 0));
+    initQueueReservedPage();
+    initQueuePriority();
+    wr16(REG_TRXFF_BNDY + 2, 0x3f7f);
 }
 
 bool RtlWifiDriver::startHardware(IOService *provider) {
@@ -2087,6 +2128,10 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fNetTxDropped = 0;
     for (uint32_t i = 0; i < rtl8188f::kRxRingSize; ++i) fRxMd[i] = nullptr;
     fRxInflight = 0; fRxRunning = false; fRxErrRun = 0;
+    fRxNeedsReset = fRxRefill = fTxNeedsReset = fTxHiNeedsReset = false;
+    fRxRecoverRun = fTxRecoverRun = 0;
+    for (uint32_t i = 0; i < rtl8188f::kRxRingSize; ++i) fRxIdle[i] = false;
+    fWantLink = false; fUserEpoch = 0; fReconnect.reset();
     fTxFrame = nullptr; fGtkCipher = 0;
     fNetTxPackets = fNetTxErrors = fNetRxPackets = fNetRxDropped = 0;
     fApChannel = 0; fApIeLen = 0; fApCap = 0;
@@ -2098,7 +2143,12 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     memset(fTargetSsid, 0, sizeof(fTargetSsid)); fTargetSsidLen = 0;
     memset(&fScanList, 0, sizeof(fScanList)); fScanList.abiVersion = RTL_WIFI_ABI_VERSION;
     fDig.reset(); fWatchdog.reset(); fThermal.setBaseline(0x20);
-    fPmkCache.clear(); fRxReorder.reset(0);
+    fPmkCache.clear();
+    for (uint8_t t = 0; t < kBaTids; ++t) { fRxReorder[t].reset(0); fBa[t] = RxBaSession{false, 0, 0, 0xFFFF}; }
+    fRxDup.reset();
+    fReorderTimer = nullptr; fReorderTimerArmed = false; fBaStatsDirty = true;
+    fRxQueued = fBaRequests = fBaAccepted = fBaDeclined = fBaEnded = 0;
+    fRxBaMpdus = fRxHeld = fRxGapTimeouts = fRxDuplicates = 0;
 
     if (!super::start(provider)) return false;
     setProperty("build-tag", "v29.0-clean");
@@ -2111,10 +2161,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fChipCut  = (uint8_t)((rd32(0x00F0) & 0xf000) >> 12);
 
     if (powerOn() != kIOReturnSuccess) return true;
-    configEndpoints((fPipeOut2 ? 1 : 0) + (fPipeOut3 ? 1 : 0));
-    initQueueReservedPage();
-    initQueuePriority();
-    wr16(REG_TRXFF_BNDY + 2, 0x3f7f);
+    configureQueues();
 
     if (downloadFirmware() != kIOReturnSuccess ||
         startFirmware() != kIOReturnSuccess ||
@@ -2198,6 +2245,11 @@ bool RtlWifiDriver::start(IOService *provider) {
             wl->addEventSource(fWatchdogTimer);
             fWatchdogTimer->setTimeoutMS(2000);
         }
+        fReorderTimer = IOTimerEventSource::timerEventSource(
+            this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &RtlWifiDriver::onReorderTimer));
+        if (fReorderTimer && wl->addEventSource(fReorderTimer) != kIOReturnSuccess) {
+            fReorderTimer->release(); fReorderTimer = nullptr;
+        }
     }
     registerService();
     return true;
@@ -2215,7 +2267,7 @@ IOReturn RtlWifiDriver::setPowerState(unsigned long powerStateOrdinal, IOService
             if (IOOutputQueue *q = d->getOutputQueue()) q->start();
             if ((d->rd32(REG_MCU_FW_DL) & BIT(6)) == 0) {
                 d->fKeysUp = false;
-                d->fDriverState = kRtlStateRecovering;
+                d->enterRecovery();
                 d->setLinkStatus(kIONetworkLinkValid);
             } else if (d->fKeysUp) {
                 d->startRx();
@@ -2296,9 +2348,13 @@ void RtlWifiDriver::txHiCompleteStatic(void *owner, void *param, IOReturn status
 
 void RtlWifiDriver::txBeComplete(unsigned idx, IOReturn status) {
     fTxBeRing.releaseSlot(idx);
-    if (status == kIOReturnSuccess) { fNetTxPackets++; if (fNetStats) fNetStats->outputPackets++; }
+    if (status == kIOReturnSuccess) { fTxRecoverRun = 0; fNetTxPackets++; if (fNetStats) fNetStats->outputPackets++; }
     else { fNetTxErrors++; if (fNetStats) fNetStats->outputErrors++; }
-    if (fNetifEnabled && !isInactive()) {
+    if (usbErrorHaltsPipe(status) && !fTxNeedsReset) {
+        fTxNeedsReset = true;
+        kickWatchdog(fTxRecoverRun);
+    }
+    if (fNetifEnabled && !isInactive() && !fTxNeedsReset) {
         if (IOOutputQueue *q = getOutputQueue()) {
             if (fTxStalled) { fTxStalled = false; q->start(); }
             else            { q->service(IOBasicOutputQueue::kServiceAsync); }
@@ -2310,7 +2366,11 @@ void RtlWifiDriver::txHiComplete(unsigned idx, IOReturn status) {
     fTxHiRing.releaseSlot(idx);
     if (status == kIOReturnSuccess) { fNetTxPackets++; if (fNetStats) fNetStats->outputPackets++; }
     else { fNetTxErrors++; if (fNetStats) fNetStats->outputErrors++; }
-    if (fNetifEnabled && !isInactive()) {
+    if (usbErrorHaltsPipe(status) && !fTxHiNeedsReset) {
+        fTxHiNeedsReset = true;
+        kickWatchdog(fTxRecoverRun);
+    }
+    if (fNetifEnabled && !isInactive() && !fTxNeedsReset) {
         if (IOOutputQueue *q = getOutputQueue()) {
             if (fTxStalled) { fTxStalled = false; q->start(); }
             else            { q->service(IOBasicOutputQueue::kServiceAsync); }
@@ -2318,7 +2378,8 @@ void RtlWifiDriver::txHiComplete(unsigned idx, IOReturn status) {
     }
 }
 
-// V29 Zero-Copy Async TX Path on proven fPipeOut3 (BE), 54M OFDM + 12 hardware auto-fallback retries
+// Async TX on fPipeOut3 (BE). Firmware rate control picks the rate for normal unicast traffic;
+// multicast and ARP/DHCP/DNS stay at 6M OFDM for reliability.
 UInt32 RtlWifiDriver::outputPacket(mbuf_t packet, void *) {
     size_t pktlen = 0;
     for (mbuf_t m = packet; m; m = mbuf_next(m)) pktlen += mbuf_len(m);
@@ -2331,6 +2392,11 @@ UInt32 RtlWifiDriver::outputPacket(mbuf_t packet, void *) {
     uint8_t hdrPeek[42];
     size_t peekLen = (pktlen < sizeof(hdrPeek)) ? pktlen : sizeof(hdrPeek);
     mbuf_copydata(packet, 0, peekLen, hdrPeek);
+
+    if (fTxNeedsReset) {            // halted pipe: keep the packet queued until recoverUsb() clears it
+        fTxStalled = true;
+        return kIOReturnOutputStall;
+    }
 
     auto cls = rtl8188f::classifyEthHeader(hdrPeek, peekLen);
     int slotIdx = fTxBeRing.acquireSlot();
@@ -2371,6 +2437,10 @@ UInt32 RtlWifiDriver::outputPacket(mbuf_t packet, void *) {
     freePacket(packet);
     if (r != kIOReturnSuccess) {
         fTxBeRing.releaseSlot(static_cast<uint32_t>(slotIdx));
+        if (usbErrorHaltsPipe(r)) {
+            fTxNeedsReset = true;
+            kickWatchdog(fTxRecoverRun);
+        }
         fNetTxErrors++; if (fNetStats) fNetStats->outputErrors++;
         return kIOReturnOutputDropped;
     }
@@ -2386,9 +2456,54 @@ void RtlWifiDriver::submitRx(unsigned idx) {
     c.owner     = this;
     c.action    = &RtlWifiDriver::rxCompleteStatic;
     c.parameter = reinterpret_cast<void *>(static_cast<uintptr_t>(idx));
+    fRxIdle[idx] = false;
     OSIncrementAtomic(&fRxInflight);
     IOReturn r = fPipeIn ? fPipeIn->io(fRxMd[idx], rtl8188f::kRxBufSize, &c, 0) : kIOReturnNoDevice;
-    if (r != kIOReturnSuccess) { OSDecrementAtomic(&fRxInflight); fRxRunning = false; }
+    if (r == kIOReturnSuccess) return;
+    OSDecrementAtomic(&fRxInflight);
+    fRxIdle[idx] = true;
+    if (!fPipeIn || r == kIOReturnNoDevice) { fRxRunning = false; return; }
+    if (usbErrorHaltsPipe(r)) { fRxRunning = false; fRxNeedsReset = true; }
+    else                      { fRxRefill = true; }   // the other buffers keep receiving
+    kickWatchdog(fRxRecoverRun);
+}
+
+// Runs the watchdog soon after a USB error. If the previous recovery brought no successful
+// transfer, wait for the regular 2 s tick instead so a dead adapter is not hammered.
+void RtlWifiDriver::kickWatchdog(uint32_t recoverRun) {
+    if (recoverRun == 0 && fWatchdogTimer && !isInactive()) fWatchdogTimer->setTimeoutMS(10);
+}
+
+// Clears halted bulk pipes and resubmits idle receive buffers (watchdog context: may block)
+void RtlWifiDriver::recoverUsb() {
+    if (fTxNeedsReset && fPipeOut3) {
+        fTxRecoverRun++;
+        fUsbStallRecoveries++;
+        if (fPipeOut3->clearStall(true) == kIOReturnSuccess) {   // also aborts the pending transfers
+            fTxNeedsReset = false;
+            if (fTxStalled && fNetifEnabled) {
+                fTxStalled = false;
+                if (IOOutputQueue *q = getOutputQueue()) q->start();
+            }
+        }
+    }
+    if (fTxHiNeedsReset && fPipeOut2) {
+        fTxRecoverRun++;
+        fUsbStallRecoveries++;
+        if (fPipeOut2->clearStall(true) == kIOReturnSuccess) fTxHiNeedsReset = false;
+    }
+    if (fDriverState != kRtlStateConnected) return;              // scan/reconnect restart receive themselves
+    if (fRxNeedsReset) {
+        fRxRecoverRun++;
+        fUsbStallRecoveries++;
+        stopRx();                                                // drains the ring and clears the halt
+        if (!fRxNeedsReset && fKeysUp && fNetifEnabled) startRx();
+    } else if (fRxRefill && fRxRunning) {
+        fRxRecoverRun++;
+        fRxRefill = false;
+        for (unsigned i = 0; i < rtl8188f::kRxRingSize && fRxRunning; i++)
+            if (fRxIdle[i]) submitRx(i);
+    }
 }
 
 void RtlWifiDriver::startRx() {
@@ -2398,10 +2513,10 @@ void RtlWifiDriver::startRx() {
         if (!fRxMd[i]) return;
     }
     // Enable USB RXDMA aggregation ONLY during live async RX
-    wr8(REG_TRXDMA_CTRL, rd8(REG_TRXDMA_CTRL) | BIT(2));
-    wr32(0x0280, (rd32(0x0280) & ~0xFF0Fu) | 0x0408u);
-    wr8(0x0290, rd8(0x0290) | BIT(1));
-    fRxErrRun = 0; fRxRunning = true;
+    //wr8(REG_TRXDMA_CTRL, rd8(REG_TRXDMA_CTRL) | BIT(2));
+    //wr32(0x0280, (rd32(0x0280) & ~0xFF0Fu) | 0x0408u);
+    //wr8(0x0290, rd8(0x0290) | BIT(1));
+    fRxErrRun = 0; fRxRefill = false; fRxRunning = true;
     for (unsigned i = 0; i < rtl8188f::kRxRingSize && fRxRunning; i++) submitRx(i);
 }
 
@@ -2409,19 +2524,26 @@ void RtlWifiDriver::stopRx() {
     fRxRunning = false;
     if (fPipeIn) fPipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
     for (int i = 0; i < 100 && fRxInflight > 0; i++) IOSleep(10);
+    if (fRxNeedsReset && fPipeIn && !isInactive() &&
+        fPipeIn->clearStall(true) == kIOReturnSuccess) fRxNeedsReset = false;
     if (fInterface && !isInactive()) {
         wr8(REG_TRXDMA_CTRL, rd8(REG_TRXDMA_CTRL) & ~BIT(2));
     }
-    fRxReorder.flushAll([this](mbuf_t m) { if (m) freePacket(m); });
+    // The AP keeps its Block Ack sessions across a scan, so keep them here and resynchronize on the next frame
+    for (uint8_t t = 0; t < kBaTids; ++t) fRxReorder[t].rebase([this](mbuf_t m) { dropRx(m); });
 }
 
 void RtlWifiDriver::rxComplete(unsigned idx, IOReturn status, uint32_t bytes) {
     if (status == kIOReturnSuccess && fRxRunning) {
-        fRxErrRun = 0;
+        fRxErrRun = 0; fRxRecoverRun = 0;
         handleRx(static_cast<const uint8_t *>(fRxMd[idx]->getBytesNoCopy()), bytes);
     } else if (status != kIOReturnSuccess) { fRxErrRun++; }
-    bool dead = (status == kIOReturnAborted || status == kIOReturnNoDevice ||
-                 status == kIOReturnNotResponding || fRxErrRun > 100);
+    if (fRxRunning && usbErrorHaltsPipe(status)) {
+        fRxRunning = false;
+        fRxNeedsReset = true;
+        kickWatchdog(fRxRecoverRun);
+    }
+    bool dead = (status == kIOReturnAborted || status == kIOReturnNoDevice || fRxErrRun > 100);
     if (!fRxRunning || dead) {
         if (dead && fRxRunning) fRxRunning = false;
         OSDecrementAtomic(&fRxInflight);
@@ -2432,7 +2554,7 @@ void RtlWifiDriver::rxComplete(unsigned idx, IOReturn status, uint32_t bytes) {
 }
 
 void RtlWifiDriver::handleRx(const uint8_t *buf, uint32_t len) {
-    uint32_t pos = 0, queued = 0;
+    uint32_t pos = 0;
     while (pos + 24 <= len) {
         uint32_t d0 = rtl8188f::getLe32(buf + pos);
         uint32_t d3 = rtl8188f::getLe32(buf + pos + 12);
@@ -2447,11 +2569,179 @@ void RtlWifiDriver::handleRx(const uint8_t *buf, uint32_t len) {
             fLastRssiDbm = rtl8188f::extractPhyRssiDbm(buf + pos + 24u, drvinfo, d3 & 0x7Fu);
         }
         if (!((d0 >> 14) & 1u) && !((d0 >> 15) & 1u)) {
-            if (rxFrame(buf + off, pktlen, d0)) queued++;
+            rxFrame(buf + off, pktlen, d0);
         }
         pos = next;
     }
-    if (queued > 0 && fNetif) fNetif->flushInputQueue();
+    if (fRxQueued > 0 && fNetif) { fRxQueued = 0; fNetif->flushInputQueue(); }
+}
+
+// Same length fix-up IONetworkInterface::inputPacket() does when it is given a length
+static void setPacketLen(mbuf_t m, uint32_t len) {
+    if (!mbuf_next(m)) mbuf_setlen(m, len);
+    mbuf_pkthdr_setlen(m, len);
+}
+
+// Queues every packet of the chain to the network stack; the caller flushes the input queue
+void RtlWifiDriver::deliverRx(mbuf_t chain) {
+    while (chain) {
+        mbuf_t next = mbuf_nextpkt(chain);
+        mbuf_setnextpkt(chain, nullptr);
+        if (fNetif && fNetifEnabled) {
+            fNetif->inputPacket(chain, 0, IONetworkInterface::kInputOptionQueuePacket);
+            fRxQueued++;
+            fNetRxPackets++; if (fNetStats) fNetStats->inputPackets++;
+        } else {
+            freePacket(chain);
+        }
+        chain = next;
+    }
+}
+
+void RtlWifiDriver::dropRx(mbuf_t chain) {
+    while (chain) {
+        mbuf_t next = mbuf_nextpkt(chain);
+        mbuf_setnextpkt(chain, nullptr);
+        freePacket(chain);
+        chain = next;
+    }
+}
+
+// Takes one received data MPDU (already decapsulated): filters duplicates and restores the order
+void RtlWifiDriver::acceptMpdu(const uint8_t *f, bool isQos, mbuf_t chain) {
+    if (f[4] & 1) { deliverRx(chain); return; }                  // group frames are neither retried nor aggregated
+    const uint16_t seqCtrl = rtl8188f::getLe16(f + 22);
+    const uint8_t  tid = isQos ? (f[24] & 0x0Fu) : 16;
+    if (tid < kBaTids && fBa[tid].active) {
+        auto &win = fRxReorder[tid];
+        fRxBaMpdus++;
+        const uint32_t before = win.storedCount();
+        if (!win.insert(static_cast<uint16_t>(seqCtrl >> 4), chain, [this](mbuf_t m) { deliverRx(m); })) {
+            fRxDuplicates++;
+            dropRx(chain);
+        } else if (win.storedCount() > before) {
+            fRxHeld++;
+        }
+        if (win.storedCount() > 0) armReorderTimer();
+        return;
+    }
+    if (fRxDup.isDuplicate(tid, (f[1] & 0x08) != 0, seqCtrl)) {
+        fRxDuplicates++;
+        dropRx(chain);
+        return;
+    }
+    deliverRx(chain);
+}
+
+void RtlWifiDriver::armReorderTimer() {
+    if (fReorderTimerArmed) return;
+    if (!fReorderTimer) {                                        // no timer: never hold frames
+        for (uint8_t t = 0; t < kBaTids; ++t) fRxReorder[t].skipGap([this](mbuf_t m) { deliverRx(m); });
+        return;
+    }
+    for (uint8_t t = 0; t < kBaTids; ++t)
+        fBa[t].markedHead = fRxReorder[t].storedCount() ? fRxReorder[t].headSeq() : 0xFFFF;
+    fReorderTimerArmed = true;
+    fReorderTimer->setTimeoutMS(30);
+}
+
+// A frame the AP gave up on never arrives: if a window has not moved since the timer was armed, skip the gap
+void RtlWifiDriver::onReorderTimer(IOTimerEventSource *) {
+    fReorderTimerArmed = false;
+    bool held = false;
+    for (uint8_t t = 0; t < kBaTids; ++t) {
+        auto &win = fRxReorder[t];
+        if (win.storedCount() > 0 && fBa[t].markedHead == win.headSeq()) {
+            fRxGapTimeouts++;
+            win.skipGap([this](mbuf_t m) { deliverRx(m); });
+        }
+        if (win.storedCount() > 0) held = true;
+    }
+    if (fRxQueued > 0 && fNetif) { fRxQueued = 0; fNetif->flushInputQueue(); }
+    if (held) armReorderTimer();
+}
+
+// Forgets all sessions and held frames (new association or lost link)
+void RtlWifiDriver::endBaSessions() {
+    for (uint8_t t = 0; t < kBaTids; ++t) {
+        fRxReorder[t].rebase([this](mbuf_t m) { dropRx(m); });
+        fBa[t] = RxBaSession{false, 0, 0, 0xFFFF};
+    }
+    fRxDup.reset();
+}
+
+// Management frame on bulk-OUT 0x02 without blocking, for use in receive completions
+IOReturn RtlWifiDriver::txMgmtAsync(const uint8_t *frame, uint16_t len, uint8_t rate) {
+    if (!fPipeOut2 || fTxHiNeedsReset || len > 256) return kIOReturnNotReady;
+    const int idx = fTxHiRing.acquireSlot();
+    if (idx < 0) return kIOReturnNoResources;
+    RtlTxSlot &slot = fTxHiRing.slot(static_cast<uint32_t>(idx));
+    uint8_t *d = slot.buf;
+    rtl8188f::TxDescParams tp{};
+    tp.frameLen      = len;
+    tp.isMulticast   = (frame[4] & 1) != 0;
+    tp.useDriverRate = true;
+    tp.driverRate    = rate;
+    rtl8188f::buildTxDesc40(d, tp);
+    rtl8188f::putLe32(d + 4, static_cast<uint32_t>(rtl8188f::kQselMgmt) << 8);
+    rtl8188f::putLe16(d + 28, 0);
+    rtl8188f::putLe16(d + 28, rtl8188f::computeTxDescChecksum(d));
+    memcpy(d + rtl8188f::kTxDescSize, frame, len);
+    const uint32_t usbLen = rtl8188f::safeUsbBulkOutLen(rtl8188f::kTxDescSize + len, d, rtl8188f::kTxBufSize);
+
+    IOUSBHostCompletion c{};
+    c.owner     = this;
+    c.action    = &RtlWifiDriver::txHiCompleteStatic;
+    c.parameter = reinterpret_cast<void *>(static_cast<uintptr_t>(idx));
+    IOReturn r = fPipeOut2->io(slot.md, usbLen, &c, 0);
+    if (r != kIOReturnSuccess) {
+        fTxHiRing.releaseSlot(static_cast<uint32_t>(idx));
+        if (usbErrorHaltsPipe(r)) { fTxHiNeedsReset = true; kickWatchdog(fTxRecoverRun); }
+    }
+    return r;
+}
+
+// The AP asks to aggregate frames towards us (ADDBA) or ends such a session (DELBA).
+// The chip sends the Block Acks itself; the driver has to answer the request and restore frame order.
+void RtlWifiDriver::handleBaAction(const uint8_t *f, uint32_t n) {
+    const rtl8188f::BaAction a = rtl8188f::parseBaAction(f, n);
+    if (a.kind == rtl8188f::BaAction::kNone) return;
+    fBaStatsDirty = true;
+    if (a.kind == rtl8188f::BaAction::kDelba) {
+        fBaEnded++;
+        if (a.tid < kBaTids && fBa[a.tid].active) {
+            fRxReorder[a.tid].rebase([this](mbuf_t m) { deliverRx(m); });
+            fBa[a.tid].active = false;
+        }
+        return;
+    }
+    fBaRequests++;
+    const bool accept = a.immediate && a.tid < kBaTids && fKeysUp;
+    uint8_t rsp[33];
+    const uint16_t len = rtl8188f::buildAddbaResponse(rsp, sizeof(rsp), fApBssid, &fEfuse[0xd7], a, accept);
+    if (txMgmtAsync(rsp, len, 0x04) != kIOReturnSuccess) return; // the AP asks again
+    if (!accept) { fBaDeclined++; return; }
+    fBaAccepted++;
+    RxBaSession &s = fBa[a.tid];
+    if (s.active && s.token == a.token && s.startSeq == a.startSeq) return;   // repeated request, session is running
+    fRxReorder[a.tid].rebase([this](mbuf_t m) { deliverRx(m); });
+    fRxReorder[a.tid].begin(a.startSeq);
+    s = RxBaSession{true, a.token, a.startSeq, 0xFFFF};
+}
+
+// Shows in ioreg whether aggregation is in use; called from the watchdog
+void RtlWifiDriver::publishBaStats() {
+    uint32_t active = 0;
+    for (uint8_t t = 0; t < kBaTids; ++t) if (fBa[t].active) active |= (1u << t);
+    setProperty("ba-requests", (uint64_t)fBaRequests, 32);
+    setProperty("ba-accepted", (uint64_t)fBaAccepted, 32);
+    setProperty("ba-declined", (uint64_t)fBaDeclined, 32);
+    setProperty("ba-ended", (uint64_t)fBaEnded, 32);
+    setProperty("ba-active-tids", (uint64_t)active, 32);
+    setProperty("rx-ba-frames", (uint64_t)fRxBaMpdus, 32);
+    setProperty("rx-reorder-held", (uint64_t)fRxHeld, 32);
+    setProperty("rx-reorder-gap-timeouts", (uint64_t)fRxGapTimeouts, 32);
+    setProperty("rx-duplicates", (uint64_t)fRxDuplicates, 32);
 }
 
 bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
@@ -2461,11 +2751,16 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
     if (fc0 == 0x80 && memcmp(f + 16, fApBssid, 6) == 0) {
         fBeaconSeen = true; return false;
     }
+    if (fc0 == 0xD0 && memcmp(f + 10, fApBssid, 6) == 0 && memcmp(f + 4, &fEfuse[0xd7], 6) == 0) {
+        handleBaAction(f, n);
+        return false;
+    }
     if (rtl8188f::isDeauthOrDisassoc(fc0) && memcmp(f + 10, fApBssid, 6) == 0) {
         static const uint8_t kBcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
         bool forUs = (memcmp(f + 4, &fEfuse[0xd7], 6) == 0) || (memcmp(f + 4, kBcast, 6) == 0);
         if (forUs) {
-            fKeysUp = false; fDriverState = kRtlStateRecovering;
+            fKeysUp = false; enterRecovery();
+            endBaSessions();
             setLinkStatus(kIONetworkLinkValid, 0);
         }
         return false;
@@ -2495,7 +2790,7 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
     if (isAmsdu) {
         rtl8188f::AmsduSubframe subs[16];
         uint32_t sc = rtl8188f::splitAmsdu(f + p, bodyLen, subs, 16);
-        bool any = false;
+        mbuf_t head = nullptr, last = nullptr;
         for (uint32_t i = 0; i < sc; ++i) {
             uint32_t pl = subs[i].payloadLen > 1500 ? 1500 : subs[i].payloadLen;
             uint32_t elen = 14u + pl;
@@ -2508,14 +2803,19 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
             eth[13] = static_cast<uint8_t>(subs[i].etherType);
             mbuf_copyback(m, 0, 14, eth, MBUF_DONTWAIT);
             mbuf_copyback(m, 14, pl, subs[i].payload, MBUF_DONTWAIT);
-            fNetif->inputPacket(m, elen, IONetworkInterface::kInputOptionQueuePacket);
-            fNetRxPackets++; fAmsduSubframes++; if (fNetStats) fNetStats->inputPackets++;
-            any = true;
+            setPacketLen(m, elen);
+            fAmsduSubframes++;
+            if (last) mbuf_setnextpkt(last, m); else head = m;
+            last = m;
         }
-        return any;
+        acceptMpdu(f, true, head);
+        return true;
     }
 
-    if (bodyLen < 8 || f[p] != 0xaa || f[p + 1] != 0xaa || f[p + 2] != 0x03) return false;
+    if (bodyLen < 8 || f[p] != 0xaa || f[p + 1] != 0xaa || f[p + 2] != 0x03) {
+        acceptMpdu(f, isQos, nullptr);          // nothing to deliver, but its sequence number is used up
+        return false;
+    }
     uint16_t et = (uint16_t)((f[p + 6] << 8) | f[p + 7]);
     if (et == 0x888e) {
         if (fIsEncrypted && bodyLen - 8 <= sizeof(fPendingGtk) && !fHavePendingGtk) {
@@ -2523,6 +2823,7 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
             fPendingGtkLen = static_cast<uint16_t>(bodyLen - 8);
             fHavePendingGtk = true;
         }
+        acceptMpdu(f, isQos, nullptr);          // consumes its sequence number
         return false;
     }
 
@@ -2530,16 +2831,43 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
     if (pl > 1500) pl = 1500;
     uint32_t elen = 14u + pl;
     mbuf_t m = allocatePacket(elen);
-    if (!m) { fNetRxDropped++; if (fNetStats) fNetStats->inputErrors++; return false; }
+    if (!m) {
+        fNetRxDropped++; if (fNetStats) fNetStats->inputErrors++;
+        acceptMpdu(f, isQos, nullptr);
+        return false;
+    }
     uint8_t eth[14];
     memcpy(eth, f + 4, 6);
     memcpy(eth + 6, f + 16, 6);
     eth[12] = static_cast<uint8_t>(et >> 8); eth[13] = static_cast<uint8_t>(et);
     mbuf_copyback(m, 0, 14, eth, MBUF_DONTWAIT);
     mbuf_copyback(m, 14, pl, f + p + 8, MBUF_DONTWAIT);
-    fNetif->inputPacket(m, elen, IONetworkInterface::kInputOptionQueuePacket);
-    fNetRxPackets++; if (fNetStats) fNetStats->inputPackets++;
+    setPacketLen(m, elen);
+    acceptMpdu(f, isQos, m);
     fBeaconSeen = true;
+    return true;
+}
+
+void RtlWifiDriver::enterRecovery() {
+    if (fDriverState != kRtlStateRecovering) fReconnect.reset();
+    fDriverState = kRtlStateRecovering;
+}
+
+// Full bring-up after the chip lost its firmware (for example across sleep)
+bool RtlWifiDriver::reinitHardware() {
+    if (powerOn() != kIOReturnSuccess) return false;
+    configureQueues();
+    if (downloadFirmware() != kIOReturnSuccess ||
+        startFirmware() != kIOReturnSuccess ||
+        initMac() != kIOReturnSuccess ||
+        initPhyBb() != kIOReturnSuccess ||
+        initPhyRf() != kIOReturnSuccess ||
+        postRfInit() != kIOReturnSuccess ||
+        initMacTail() != kIOReturnSuccess) return false;
+    setCrystalCap(fEfuse[0xb9] & 0x3f);
+    initCalib();
+    initStatistics();
+    setStationMode();
     return true;
 }
 
@@ -2549,30 +2877,31 @@ void RtlWifiDriver::onWatchdogTick(IOTimerEventSource *sender) {
         fHavePendingGtk = false;
         handleGtkRekey(fPendingGtk, fPendingGtkLen);
     }
-    if (fDriverState == kRtlStateRecovering && fTargetSsidLen > 0) {
-        if ((++fRecoverTick % 2u) == 0u) {
+    recoverUsb();
+    if (fBaStatsDirty || fRxBaMpdus || fRxDuplicates) { fBaStatsDirty = false; publishBaStats(); }
+    if (fDriverState == kRtlStateRecovering) {
+        if (fReconnect.tick()) {
             stopRx();
-            if ((rd32(REG_MCU_FW_DL) & BIT(6)) == 0) {
-                if (powerOn() == kIOReturnSuccess &&
-                    downloadFirmware() == kIOReturnSuccess &&
-                    startFirmware() == kIOReturnSuccess &&
-                    initMac() == kIOReturnSuccess &&
-                    initPhyBb() == kIOReturnSuccess &&
-                    initPhyRf() == kIOReturnSuccess &&
-                    postRfInit() == kIOReturnSuccess &&
-                    initMacTail() == kIOReturnSuccess) {
-                    setCrystalCap(fEfuse[0xb9] & 0x3f);
-                    initCalib();
-                    initStatistics();
-                    setStationMode();
+            bool ok = (rd32(REG_MCU_FW_DL) & BIT(6)) != 0 || reinitHardware();
+            if (ok && !fWantLink) {
+                fDriverState = kRtlStateDisconnected;            // hardware is back, nothing to rejoin
+            } else {
+                if (ok) ok = connectToCurrentTarget();
+                // fWantLink is cleared if the user disconnected or chose another network meanwhile
+                if (!ok && !fKeysUp && (fWantLink || fDriverState == kRtlStateRecovering)) {
+                    fDriverState = kRtlStateRecovering;
+                    fReconnect.onFailure();
                 }
             }
-            connectToCurrentTarget();
         }
-    } else if (fKeysUp && fNetifEnabled && !fRxRunning && fRxInflight == 0) {
+    } else if (fDriverState == kRtlStateConnected && fKeysUp && fNetifEnabled &&
+               !fRxRunning && !fRxNeedsReset && fRxInflight == 0) {
         startRx();
     }
-    if (sender) sender->setTimeoutMS(2000);
+    // an error raised while this handler ran must not wait for the next regular tick
+    bool soon = ((fTxNeedsReset || fTxHiNeedsReset) && fTxRecoverRun == 0) ||
+                ((fRxNeedsReset || fRxRefill) && fRxRecoverRun == 0 && fDriverState == kRtlStateConnected);
+    if (sender) sender->setTimeoutMS(soon ? 10 : 2000);
 }
 
 // ---------- IOUserClient runtime API (all gated cleanly!) ----------
@@ -2614,7 +2943,8 @@ IOReturn RtlWifiDriver::ucStartScan() {
         d->setBssidFilter(false);
         d->fDriverState = kRtlStateScanning;
         d->scanAll();
-        d->fDriverState = d->fKeysUp ? kRtlStateConnected : kRtlStateDisconnected;
+        d->fDriverState = d->fKeysUp ? kRtlStateConnected
+                        : (d->fWantLink ? kRtlStateRecovering : kRtlStateDisconnected);
         if (d->fKeysUp && d->fHaveAp) {
             d->setChannelBw(d->fApChannel, 0);
             d->setBssidFilter(true);
@@ -2639,6 +2969,15 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
     auto fn = [](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
         const auto *r = static_cast<const RtlWifiConnectReq *>(arg0);
+        // The menu app also calls this after wake. If it repeats the network we are already trying to
+        // get back to, a failed attempt must not cancel the automatic reconnect.
+        const bool    sameTarget = d->fWantLink && r->ssidLen == d->fTargetSsidLen &&
+                                   memcmp(r->ssid, d->fTargetSsid, r->ssidLen) == 0;
+        const bool    oldEncrypted = d->fIsEncrypted;
+        uint8_t       oldPmk[32];
+        memcpy(oldPmk, d->fPmk, sizeof(oldPmk));
+        const uint32_t epoch = ++d->fUserEpoch;
+        d->fWantLink = false;
         d->stopRx();
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0); // Force macOS configd LINK DOWN -> UP for fresh DHCP
@@ -2664,7 +3003,12 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
         } else {
             d->fHavePmk = false;
         }
-        return d->connectToCurrentTarget() ? kIOReturnSuccess : kIOReturnNotReady;
+        const bool resume = sameTarget && oldEncrypted == d->fIsEncrypted &&
+                            (!d->fIsEncrypted || (d->fHavePmk && rtlcrypto::ct_equal(oldPmk, d->fPmk, 32)));
+        rtlcrypto::secure_zero(oldPmk, sizeof(oldPmk));
+        if (d->connectToCurrentTarget()) return kIOReturnSuccess;
+        if (resume && epoch == d->fUserEpoch) { d->fWantLink = true; d->enterRecovery(); }
+        return kIOReturnNotReady;
     };
     return getCommandGate()
         ? getCommandGate()->runAction(fn, const_cast<RtlWifiConnectReq *>(req))
@@ -2674,6 +3018,8 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
 IOReturn RtlWifiDriver::ucDisconnect() {
     auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
+        d->fUserEpoch++;
+        d->fWantLink = false;                     // user ended the link: no automatic reconnect
         d->stopRx();
         d->fKeysUp = false; d->fHaveAp = false;
         d->fDriverState = kRtlStateDisconnected;
@@ -2696,7 +3042,7 @@ IOReturn RtlWifiDriver::ucGetDiagnostics(RtlWifiDiagnostics *out) {
     out->usbStallRecoveries = fUsbStallRecoveries;
     out->thermalDelta       = fThermal.lastDelta();
     out->amsduSubframes     = fAmsduSubframes;
-    out->reorderFlushes     = fRxReorder.flushCount();
+    out->reorderFlushes     = fRxGapTimeouts;
     out->pmkCacheHits       = fPmkCache.hits();
     out->roamCount          = fRoamCount;
     return kIOReturnSuccess;
@@ -2720,6 +3066,11 @@ void RtlWifiDriver::stop(IOService *provider) {
         fWatchdogTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWatchdogTimer);
         fWatchdogTimer->release(); fWatchdogTimer = nullptr;
+    }
+    if (fReorderTimer) {
+        fReorderTimer->cancelTimeout();
+        if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fReorderTimer);
+        fReorderTimer->release(); fReorderTimer = nullptr;
     }
     fTxBeRing.setStopped(true); fTxHiRing.setStopped(true);
     if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);

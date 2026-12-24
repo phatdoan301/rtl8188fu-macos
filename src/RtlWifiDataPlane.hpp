@@ -40,6 +40,7 @@ static constexpr uint32_t kTxDw2AggBreak     = (1u << 16);
 static constexpr uint32_t kTxDw2AmpduDensity = (5u << 20);
 static constexpr uint32_t kTxDw3UseRate      = (1u << 8);
 static constexpr uint32_t kTxDw4RetryLimitEn = (1u << 17);
+static constexpr uint32_t kTxDw4DataRateFbAll = (0x1Fu << 8); // TXDESC40_DATA_RATE_FB
 static constexpr uint32_t kTxDw8HwSeqEnable  = (1u << 15);
 
 static constexpr uint8_t  kQselBe            = 0x00;
@@ -198,7 +199,7 @@ static inline void buildTxDesc40(uint8_t *d, const TxDescParams &p) {
     uint32_t dw3 = p.useDriverRate ? kTxDw3UseRate : 0u;
     uint32_t dw4 = p.useDriverRate
         ? (static_cast<uint32_t>(p.driverRate) | (12u << 18) | kTxDw4RetryLimitEn)
-        : 0u;
+        : kTxDw4DataRateFbAll; // firmware picks the rate and may fall back through all of them
     putLe32(d + 12, dw3);
     putLe32(d + 16, dw4);
     putLe32(d + 32, kTxDw8HwSeqEnable);
@@ -364,7 +365,107 @@ static inline uint16_t buildAddbaRequest(uint8_t *out, size_t outCap,
     return 33;
 }
 
-struct H2cCommand { uint32_t cmd; uint16_t ext; };
+// ext holds message bytes 4..7 and is only written to the mailbox when hasExt is set
+struct H2cCommand { uint32_t cmd; uint32_t ext; bool hasExt; };
+
+// Block Ack action frames received from the AP (category 3)
+struct BaAction {
+    enum Kind : uint8_t { kNone, kAddbaRequest, kDelba } kind;
+    uint8_t  token;
+    uint8_t  tid;
+    bool     immediate;
+    uint16_t bufSize;
+    uint16_t timeout;
+    uint16_t startSeq;
+};
+
+static inline BaAction parseBaAction(const uint8_t *f, uint32_t n) {
+    BaAction a{};
+    if (!f || n < 26 || f[0] != 0xD0 || (f[1] & 0x40) || f[24] != 3) return a;
+    if (f[25] == 0 && n >= 33) {
+        const uint16_t param = getLe16(f + 27);
+        a.kind      = BaAction::kAddbaRequest;
+        a.token     = f[26];
+        a.immediate = (param & 0x0002u) != 0;
+        a.tid       = static_cast<uint8_t>((param >> 2) & 0x0Fu);
+        a.bufSize   = static_cast<uint16_t>(param >> 6);
+        a.timeout   = getLe16(f + 29);
+        a.startSeq  = static_cast<uint16_t>(getLe16(f + 31) >> 4);
+    } else if (f[25] == 2 && n >= 30) {
+        const uint16_t param = getLe16(f + 26);
+        if (param & 0x0800u) {           // sent by the originator: ends the AP-to-us session
+            a.kind = BaAction::kDelba;
+            a.tid  = static_cast<uint8_t>(param >> 12);
+        }
+    }
+    return a;
+}
+
+// Answers an ADDBA request: immediate Block Ack, at most 64 buffers, no A-MSDU inside A-MPDU (as Linux does)
+static inline uint16_t buildAddbaResponse(uint8_t *out, size_t outCap, const uint8_t apBssid[6],
+                                          const uint8_t staMac[6], const BaAction &req, bool accept) {
+    if (!out || outCap < 33) return 0;
+    memset(out, 0, 33);
+    out[0] = 0xD0;
+    memcpy(out + 4,  apBssid, 6);
+    memcpy(out + 10, staMac,  6);
+    memcpy(out + 16, apBssid, 6);
+    out[24] = 3; out[25] = 1; out[26] = req.token;
+    putLe16(out + 27, accept ? 0 : 37);  // 37 = request declined
+    const uint16_t buf = (req.bufSize == 0 || req.bufSize > 64) ? 64 : req.bufSize;
+    putLe16(out + 29, static_cast<uint16_t>(0x0002u | ((req.tid & 0x0Fu) << 2) | (buf << 6)));
+    putLe16(out + 31, req.timeout);
+    return 33;
+}
+
+// Drops retransmissions of a frame that already arrived (its ACK was lost); same rule as mac80211
+class RxDupFilter {
+public:
+    void reset() { for (uint32_t i = 0; i < 17; ++i) fLast[i] = 0xFFFFFFFFu; }
+    // tid 0..15 for QoS data, 16 for non-QoS data
+    bool isDuplicate(uint8_t tid, bool retry, uint16_t seqCtrl) {
+        if (tid > 16) return false;
+        if (retry && fLast[tid] == seqCtrl) return true;
+        fLast[tid] = seqCtrl;
+        return false;
+    }
+private:
+    uint32_t fLast[17];
+};
+
+// Firmware rate-control setup for one AP: rate table id, allowed-rate bitmap
+// (bits 0-3 CCK, 4-11 OFDM, 12-19 MCS0-7) and short GI.
+struct RaConfig { uint8_t raid; uint32_t mask; bool shortGi; };
+
+// Only allows rates the AP advertises, so a legacy AP is never sent HT frames.
+static inline RaConfig buildRaConfig(const uint8_t *ies, uint16_t ieLen) {
+    static const uint8_t kRates[12] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108}; // 500 kb/s units
+    uint32_t legacy = 0, mcs = 0;
+    bool sgi = false;
+    uint32_t p = 0;
+    while (ies && p + 2u <= ieLen) {
+        const uint8_t tag = ies[p], len = ies[p + 1];
+        if (p + 2u + len > ieLen) break;
+        const uint8_t *d = ies + p + 2;
+        if (tag == 1 || tag == 50) {
+            for (uint8_t i = 0; i < len; ++i)
+                for (uint8_t r = 0; r < 12; ++r)
+                    if ((d[i] & 0x7Fu) == kRates[r]) legacy |= (1u << r);
+        } else if (tag == 45 && len == 26) {
+            sgi = (d[0] & 0x20u) != 0;
+            mcs = d[3];
+        }
+        p += 2u + len;
+    }
+    // Table ids and masks as in Linux rtl8xxxu (RATEID_IDX_*, rtl8xxxu_refresh_rate_mask)
+    if (mcs) return RaConfig{3, (legacy | (mcs << 12)) & 0x000FF005u, sgi};
+    if (legacy & 0xFF0u) {
+        return (legacy & 0xFu) ? RaConfig{6, legacy & 0xFF5u, false}
+                               : RaConfig{7, legacy & 0xFF0u, false};
+    }
+    if (legacy) return RaConfig{8, legacy, false};
+    return RaConfig{6, 0xFF5u, false}; // no rate elements seen: plain 802.11b/g
+}
 
 static inline H2cCommand buildH2cMediaStatus(bool connected, uint8_t macId = 0) {
     H2cCommand h{};
@@ -374,14 +475,14 @@ static inline H2cCommand buildH2cMediaStatus(bool connected, uint8_t macId = 0) 
     return h;
 }
 
-static inline H2cCommand buildH2cRaMask(uint8_t macId, bool ht40, bool shortGi) {
+static inline H2cCommand buildH2cRaMask(uint8_t macId, bool ht40, const RaConfig &ra) {
     H2cCommand h{};
-    const uint8_t raid = 3u;
     h.cmd = static_cast<uint32_t>(kH2cMacidCfg) |
             (static_cast<uint32_t>(macId & 0x7Fu) << 8) |
-            (static_cast<uint32_t>((raid & 0x1Fu) | (shortGi ? 0x80u : 0x00u)) << 16) |
+            (static_cast<uint32_t>((ra.raid & 0x1Fu) | (ra.shortGi ? 0x80u : 0x00u)) << 16) |
             (static_cast<uint32_t>(ht40 ? 1u : 0u) << 24);
-    h.ext = 0xFFFFu;
+    h.ext = ra.mask;
+    h.hasExt = true;
     return h;
 }
 
