@@ -6,6 +6,53 @@
 #include "../src/RtlWifiDataPlane.hpp"
 #include "../src/RtlWifiStability.hpp"
 #include "../src/RtlWifiCrypto.h"
+#include "../src/RtlWifiIqk.hpp"
+#include <map>
+
+// Simulated chip for the IQ calibration: plain registers plus programmable measurement results
+struct FakeRadio {
+    std::map<uint16_t, uint32_t> bb;
+    std::map<uint8_t, uint32_t> rf;
+    int shots = 0, failShots = 0, failAt = -1, accesses = 0, writes = 0;
+    uint32_t errs = 0;
+    bool rxFails = false;
+    bool ok() { if (accesses++ == failAt) { errs++; return false; } return true; }
+    uint32_t read32(uint16_t r) {
+        if (!ok()) return 0;
+        const bool bad = shots <= failShots;
+        switch (r) {
+        case 0x0e94: return 0x01050000u;
+        case 0x0e9c: return 0x03f60000u;
+        case 0x0ea4: return 0x01020000u;
+        case 0x0eac: return 0x00030000u | (bad ? 1u << 28 : 0) | (rxFails ? 1u << 27 : 0);
+        }
+        return bb[r];
+    }
+    uint8_t read8(uint16_t r) { return ok() ? static_cast<uint8_t>(bb[static_cast<uint16_t>(r & ~3)] >> (8 * (r & 3))) : 0; }
+    void write32(uint16_t r, uint32_t v) { writes++; if (!ok()) return; bb[r] = v; if (r == 0x0e48 && v == 0xf8000000u) shots++; }
+    void write8(uint16_t r, uint8_t v) {
+        writes++; if (!ok()) return;
+        uint32_t &w = bb[static_cast<uint16_t>(r & ~3)]; const int s = 8 * (r & 3);
+        w = (w & ~(0xffu << s)) | (static_cast<uint32_t>(v) << s);
+    }
+    uint32_t readRf(uint8_t r) { return ok() ? rf[r] : 0; }
+    void writeRf(uint8_t r, uint32_t v) { writes++; if (ok()) rf[r] = v & 0xfffff; }
+    void sleepMs(uint32_t) {}
+    uint32_t errors() { return errs; }
+    FakeRadio() {
+        bb[0x0820] = 0x01000100; bb[0x0c04] = 0x03a05611; bb[0x0c08] = 0xe4; bb[0x0874] = 0x25004000;
+        bb[0x0948] = 0x99000000; bb[0x0c14] = 0x40000100; bb[0x0c4c] = 0x007f037f; bb[0x0c50] = 0x69553420;
+        bb[0x0c80] = 0x390000e4; bb[0x0520] = 0x00000f0f; bb[0x0550] = 0x1010; bb[0x0040] = 0x8; bb[0x0800] = 0x83045700;
+        rf[0xb0] = 0xff9f0; rf[0xdf] = 0x180;
+    }
+};
+
+static bool sameOperatingState(FakeRadio &a, FakeRadio &b) {
+    for (uint16_t r : {0x085c, 0x0e6c, 0x0e70, 0x0eec, 0x0520, 0x0550, 0x0040, 0x0c04, 0x0c08, 0x0874, 0x0b68, 0x0b6c,
+                       0x0870, 0x0860, 0x0864, 0x0800, 0x0948, 0x0c50})
+        if (a.bb[r] != b.bb[r]) { std::printf("register %04x: %08x != %08x\n", r, a.bb[r], b.bb[r]); return false; }
+    return a.rf[0xb0] == b.rf[0xb0];
+}
 
 int main() {
     // 1. ABI v3 packed struct sizes
@@ -211,6 +258,35 @@ int main() {
     assert(!df.isDuplicate(1, true, 0x10));                // other TID
     assert(!df.isDuplicate(0, false, 0x10));               // no retry bit
     assert(!df.isDuplicate(0, true, 0x20));
+
+    // 16. IQ calibration: result applied, operating registers restored
+    {
+        FakeRadio ref, c;
+        auto r = rtl8188f::IqCalibrator<FakeRadio>(c).run();
+        assert(r.applied && r.rxApplied && r.candidate == 0 && r.rounds == 2 && r.ioErrors == 0);
+        assert(r.txX == 0x105 && r.txY == 0x3f6 && r.rxX == 0x102 && r.rxY == 0x003);
+        assert(sameOperatingState(c, ref));
+        assert(c.bb[0x0c14] == (0x40000000u | (3u << 10) | 0x102u));
+        assert((c.bb[0x0c80] & 0x3ffu) == ((0x105u * 0xe4u) >> 8) && (c.bb[0x0c80] >> 22) == 0xe4u);
+        assert((c.bb[0x0e28] & 0xffffff00u) == 0);
+        // The radio never answers: default correction kept
+        FakeRadio dead; dead.failShots = 1000;
+        r = rtl8188f::IqCalibrator<FakeRadio>(dead).run();
+        assert(!r.applied && sameOperatingState(dead, ref) && dead.bb[0x0c80] == ref.bb[0x0c80] && dead.bb[0x0c14] == ref.bb[0x0c14]);
+        // Receive half fails: only the transmit half is applied
+        FakeRadio half; half.rxFails = true;
+        r = rtl8188f::IqCalibrator<FakeRadio>(half).run();
+        assert(r.applied && !r.rxApplied && half.bb[0x0c14] == ref.bb[0x0c14] && sameOperatingState(half, ref));
+        // One failing USB access at any position: chip restored and default correction kept, or fully applied
+        for (int at = 0; at < c.accesses; ++at) {
+            FakeRadio f; f.failAt = at;
+            r = rtl8188f::IqCalibrator<FakeRadio>(f).run();
+            assert(f.errs == 1 && !r.restoreFailed);
+            if (r.rounds == 0) assert(f.writes == 0);
+            if (r.ioErrors) assert(!r.applied && f.bb[0x0c80] == ref.bb[0x0c80] && f.bb[0x0c14] == ref.bb[0x0c14]);
+            if (r.ioErrors && !sameOperatingState(f, ref)) { std::printf("not restored, failure at %d\n", at); assert(false); }
+        }
+    }
 
     std::printf("ALL V29 CLEAN + 1x1 HT CAP + RING-0 FUZZ HOSTTESTS PASSED!\n");
     return 0;

@@ -50,6 +50,8 @@ class RtlWifiDriver : public IOEthernetController {
     void     initQueueReservedPage();
     IOReturn initQueuePriority();
     IOReturn initMac();
+    IOReturn initAntenna();
+    uint32_t fRegErrors;         // failed register accesses
 
     // PHY / RF init and deferred MAC steps (rtl8188fu_init_phy_bb / _init_phy_rf / init_device tail)
     uint8_t  fChipCut;
@@ -61,6 +63,7 @@ class RtlWifiDriver : public IOEthernetController {
     IOReturn initMacTail();
     uint32_t readRfReg(uint8_t reg);
     IOReturn initCalib();
+    bool     calibrateIq();
     void     setTxPower(uint8_t channel);
     void     spurCalibration(uint8_t channel);
     IOReturn setChannel20(uint8_t channel);

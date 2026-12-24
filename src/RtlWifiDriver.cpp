@@ -2,6 +2,7 @@
 #include "rtl8188fufw.h"          // generated: rtl8188fufw_bin[], rtl8188fufw_bin_len
 #include "RtlWifiTables.h"         // generated: kRtl8188fMacTable[]
 #include "RtlWifiCrypto.h"
+#include "RtlWifiIqk.hpp"
 #if __has_include("RtlWifiSecrets.h")
 #if __has_include("RtlWifiSecrets.h")
 #include "RtlWifiSecrets.h"
@@ -107,7 +108,9 @@ IOReturn RtlWifiDriver::readReg(uint16_t reg, void *buf, uint16_t len) {
     req.wIndex = 0;
     req.wLength = len;
     uint32_t got = 0;
-    return fInterface->deviceRequest(req, buf, got, 1000);
+    IOReturn r = fInterface->deviceRequest(req, buf, got, 1000);
+    if (r != kIOReturnSuccess) fRegErrors++;
+    return r;
 }
 
 IOReturn RtlWifiDriver::writeReg(uint16_t reg, const void *buf, uint16_t len) {
@@ -119,7 +122,9 @@ IOReturn RtlWifiDriver::writeReg(uint16_t reg, const void *buf, uint16_t len) {
     req.wIndex = 0;
     req.wLength = len;
     uint32_t got = 0;
-    return fInterface->deviceRequest(req, const_cast<void *>(buf), got, 1000);
+    IOReturn r = fInterface->deviceRequest(req, const_cast<void *>(buf), got, 1000);
+    if (r != kIOReturnSuccess) fRegErrors++;
+    return r;
 }
 
 uint8_t  RtlWifiDriver::rd8(uint16_t reg)  { uint8_t  v = 0; readReg(reg, &v, 1); return v; }
@@ -455,6 +460,26 @@ IOReturn RtlWifiDriver::initQueuePriority() {
     return kIOReturnSuccess;
 }
 
+// rtl8723bu_phy_init_antenna_selection (also used by the 8188F): routes the antenna switch to the radio.
+// Linux runs it right after the firmware start.
+IOReturn RtlWifiDriver::initAntenna() {
+    const uint32_t err0 = fRegErrors;
+    auto update = [this](uint16_t reg, uint32_t clear, uint32_t set) {
+        uint32_t v = 0;
+        if (readReg(reg, &v, 4) == kIOReturnSuccess) wr32(reg, (v & ~clear) | set);
+    };
+    update(0x0064, BIT(20) | BIT(24), 0);              // REG_PAD_CTRL1
+    update(0x0040, BIT(4), 0);                         // REG_GPIO_MUXCFG
+    update(0x0040, 0, BIT(3));
+    update(0x004c, 0, BIT(24));                        // REG_LEDCFG0
+    update(0x004c, BIT(23), 0);                        // DPDT_SELECT
+    update(0x0944, 0, BIT(0) | BIT(1));                // REG_RFE_BUFFER
+    update(0x0930, 0xff, 0x77);                        // REG_RFE_CTRL_ANTA_SRC
+    update(0x0038, 0, BIT(11));                        // REG_PWR_DATA: EEPRPAD_RFE_CTRL_EN
+    setProperty("ant-init-errors", (uint64_t)(fRegErrors - err0), 32);
+    return fRegErrors == err0 ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 // rtl8xxxu_init_mac: write the 8188F MAC table (8-bit writes); the 8188F has no extra tail writes
 IOReturn RtlWifiDriver::initMac() {
     uint32_t writeErrors = 0, mismatches = 0;
@@ -747,8 +772,35 @@ uint32_t RtlWifiDriver::readRfReg(uint8_t reg) {
     return ret & 0xfffff;
 }
 
-// Remaining init_device steps for the 8188F: TX power, LC calibration, thermal meter,
-// burst/aggregation, multicast filter, MAC address. IQ calibration is not included.
+// IQ calibration. If it fails, the radio keeps the default correction from the PHY table.
+// Returns false only if the registers it changed could not be restored.
+bool RtlWifiDriver::calibrateIq() {
+    struct Io {
+        RtlWifiDriver *d;
+        uint8_t  read8(uint16_t r)               { return d->rd8(r); }
+        uint32_t read32(uint16_t r)              { return d->rd32(r); }
+        void     write8(uint16_t r, uint8_t v)   { d->wr8(r, v); }
+        void     write32(uint16_t r, uint32_t v) { d->wr32(r, v); }
+        uint32_t readRf(uint8_t r)               { return d->readRfReg(r); }
+        void     writeRf(uint8_t r, uint32_t v)  { d->writeRfReg(r, v); }
+        void     sleepMs(uint32_t ms)            { IOSleep(ms); }
+        uint32_t errors()                        { return d->fRegErrors; }
+    } io{this};
+    const rtl8188f::IqkResult r = rtl8188f::IqCalibrator<Io>(io).run();
+    setProperty("iqk-applied", r.applied);
+    setProperty("iqk-rx-applied", r.rxApplied);
+    setProperty("iqk-candidate", (uint64_t)(uint32_t)(r.candidate + 1), 8);   // 0 = none
+    setProperty("iqk-rounds", (uint64_t)r.rounds, 8);
+    setProperty("iqk-io-errors", (uint64_t)r.ioErrors, 32);
+    setProperty("iqk-tx-x", (uint64_t)r.txX, 16);
+    setProperty("iqk-tx-y", (uint64_t)r.txY, 16);
+    setProperty("iqk-rx-x", (uint64_t)r.rxX, 16);
+    setProperty("iqk-rx-y", (uint64_t)r.rxY, 16);
+    return !r.restoreFailed;
+}
+
+// Remaining init_device steps for the 8188F: TX power, LC and IQ calibration, thermal meter,
+// burst/aggregation, multicast filter, MAC address.
 IOReturn RtlWifiDriver::initCalib() {
     uint32_t errs = 0;
 #define W(reg, len, val) do { uint32_t _v = (uint32_t)(val); \
@@ -773,6 +825,8 @@ IOReturn RtlWifiDriver::initCalib() {
     else W(0x0522, 1, 0x00);
     setProperty("lc-cal-loops", (uint64_t)i, 32);      // 100 = timed out
     setProperty("rf-0x18-before-cal", (uint64_t)rfAmode, 32);
+
+    if (!calibrateIq()) errs++;
 
     // thermal meter (gen2, 8188F)
     v32 = readRfReg(0x42);                             // RF6052_REG_T_METER_8723B
@@ -829,6 +883,10 @@ IOReturn RtlWifiDriver::initCalib() {
 
 #undef W
     setProperty("calib-write-errors", (uint64_t)errs, 32);
+    setProperty("antenna-src-readback", (uint64_t)rd32(0x0930), 32);
+    setProperty("rx-iq-readback", (uint64_t)rd32(0x0c14), 32);
+    setProperty("tx-iq-readback", (uint64_t)rd32(0x0c80), 32);
+    setProperty("trx-path-readback", (uint64_t)rd32(0x0c04), 32);
     setProperty("tx-agc-ofdm-readback", (uint64_t)rd32(0x0e00), 32);
     setProperty("tx-agc-mcs-readback", (uint64_t)rd32(0x0e10), 32);
     setProperty("tx-agc-cck-readback", (uint64_t)rd32(0x0e08), 32);
@@ -2128,6 +2186,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fNetTxDropped = 0;
     for (uint32_t i = 0; i < rtl8188f::kRxRingSize; ++i) fRxMd[i] = nullptr;
     fRxInflight = 0; fRxRunning = false; fRxErrRun = 0;
+    fRegErrors = 0;
     fRxNeedsReset = fRxRefill = fTxNeedsReset = fTxHiNeedsReset = false;
     fRxRecoverRun = fTxRecoverRun = 0;
     for (uint32_t i = 0; i < rtl8188f::kRxRingSize; ++i) fRxIdle[i] = false;
@@ -2165,6 +2224,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
 
     if (downloadFirmware() != kIOReturnSuccess ||
         startFirmware() != kIOReturnSuccess ||
+        initAntenna() != kIOReturnSuccess ||
         initMac() != kIOReturnSuccess ||
         initPhyBb() != kIOReturnSuccess ||
         initPhyRf() != kIOReturnSuccess ||
@@ -2859,6 +2919,7 @@ bool RtlWifiDriver::reinitHardware() {
     configureQueues();
     if (downloadFirmware() != kIOReturnSuccess ||
         startFirmware() != kIOReturnSuccess ||
+        initAntenna() != kIOReturnSuccess ||
         initMac() != kIOReturnSuccess ||
         initPhyBb() != kIOReturnSuccess ||
         initPhyRf() != kIOReturnSuccess ||
