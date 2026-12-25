@@ -16,7 +16,8 @@ had run for 13 minutes: a bad pointer in the kernel's own zone tables, cause unk
 0.2.0 adds joining, for open and WPA2 personal networks on 2.4 GHz. 0.2.1 joined a WPA2 network
 from System Settings on 2026-12-25 and the link stayed up. macOS picks the network and
 derives the key, RtlWifiDriver joins with it, and the data still goes through RtlWifiDriver's own interface (en0), under the adapter's own
-address: enX only gives itself a 169.254 address. Moving data through enX is not written.
+address: enX only gives itself a 169.254 address. From 0.3.0 on the chip uses enX's address while enX is on a network, which leaves en0
+without a connection until data moves through enX. That is not written yet, so do not install this state.
 
 - It uses Apple's private classes (IO80211Family, IOSkywalkFamily, corecapture). Their layout changes between
   macOS builds, so the kext is generated for the running build and refuses to start on any other.

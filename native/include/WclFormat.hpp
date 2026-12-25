@@ -239,8 +239,8 @@ static inline bool parseJoin(const void *request, RtlNativeJoin *j) {
 }
 
 // macOS names interfaces by MAC address. RtlWifiDriver's Ethernet interface already has the adapter's own one, so with the
-// same address this card is given the taken name (en0) again and again and never appears. The changed address is only
-// presented to macOS: the chip has to be given it too before this card can join a network.
+// same address this card is given the taken name (en0) again and again and never appears. The chip uses
+// the changed address too while this card is on a network, see RtlNativeJoin::mac.
 static inline void makeSeparateMac(uint8_t *mac) {
     if (mac[0] & 2) mac[5] ^= 0x80;                              // already a local address: differ elsewhere
     else mac[0] |= 2;                                            // locally administered

@@ -254,6 +254,8 @@ class RtlWifiDriver : public IOEthernetController {
     IOReturn readEfuse8(uint16_t offset, uint8_t *data);
     IOReturn readEfuse();
     uint8_t  fEfuse[512];
+    uint8_t  fMac[6];            // the adapter's own address (eFuse 0xd7), or that of RtlWifiNative's interface
+    void     setStationMac(const uint8_t *mac);
 
 public:
     bool start(IOService *provider) override;

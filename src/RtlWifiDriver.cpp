@@ -398,6 +398,7 @@ IOReturn RtlWifiDriver::readEfuse() {
 
 exit:
     wr8(REG_EFUSE_ACCESS, EFUSE_ACCESS_OFF);
+    memcpy(fMac, &fEfuse[0xd7], 6);
     return ret;
 }
 
@@ -879,7 +880,7 @@ IOReturn RtlWifiDriver::initCalib() {
     // multicast filter (init_reg_rxfltmap) and MAC address
     W(0x0620, 4, 0xffffffff);                          // REG_MAR
     W(0x0624, 4, 0xffffffff);
-    for (int k = 0; k < 6; k++) W(0x0610 + k, 1, fEfuse[0xd7 + k]);   // REG_MACID
+    for (int k = 0; k < 6; k++) W(0x0610 + k, 1, fMac[k]);   // REG_MACID
 
 #undef W
     setProperty("calib-write-errors", (uint64_t)errs, 32);
@@ -1273,7 +1274,7 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
                 }
             }
         }
-        if (!crc && off + 30 <= got && buf[off] == 0x10 && memcmp(buf + off + 4, &fEfuse[0xd7], 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0) {
+        if (!crc && off + 30 <= got && buf[off] == 0x10 && memcmp(buf + off + 4, fMac, 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0) {
             assocResp++;
             uint32_t st = (uint32_t)buf[off + 26] | ((uint32_t)buf[off + 27] << 8);
             if (assocResp == 1) {
@@ -1344,7 +1345,7 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
                     }
                 }
             }
-            if (off + hl + 8 <= got && memcmp(buf + off + 4, &fEfuse[0xd7], 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0 && memcmp(buf + off + hl, kSnap, 8) == 0) {
+            if (off + hl + 8 <= got && memcmp(buf + off + 4, fMac, 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0 && memcmp(buf + off + hl, kSnap, 8) == 0) {
                 eapol++;
                 uint32_t es = off + hl + 8;                        // EAPOL header
                 if (es + 99 <= got && buf[es + 1] == 3 && buf[es + 4] == 2) {   // EAPOL-Key, RSN descriptor
@@ -1372,7 +1373,7 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
                 }
             }
         }
-        if (!crc && off + 30 <= got && buf[off] == 0xb0 && memcmp(buf + off + 4, &fEfuse[0xd7], 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0) {
+        if (!crc && off + 30 <= got && buf[off] == 0xb0 && memcmp(buf + off + 4, fMac, 6) == 0 && memcmp(buf + off + 10, fApBssid, 6) == 0) {
             authResp++;
             uint32_t st = (uint32_t)buf[off + 28] | ((uint32_t)buf[off + 29] << 8);
             if (authResp == 1) authStatus = st;
@@ -1462,7 +1463,7 @@ IOReturn RtlWifiDriver::txProbeRequest(uint8_t channel, uint8_t rate, char tag, 
     memset(f, 0, sizeof(f));
     f[0] = 0x40;                                    // management, probe request
     memset(f + 4, 0xff, 6);                         // DA
-    memcpy(f + 10, &fEfuse[0xd7], 6);               // SA = adapter MAC
+    memcpy(f + 10, fMac, 6);               // SA = adapter MAC
     memset(f + 16, 0xff, 6);                        // BSSID
     uint16_t n = 24;
     f[n++] = 0x00;
@@ -1487,7 +1488,7 @@ IOReturn RtlWifiDriver::txAuth(uint8_t channel, uint8_t rate, char tag) {
     memset(f, 0, sizeof(f));
     f[0] = 0xb0;                                    // management, authentication
     memcpy(f + 4, fApBssid, 6);                     // DA = AP
-    memcpy(f + 10, &fEfuse[0xd7], 6);               // SA = adapter MAC
+    memcpy(f + 10, fMac, 6);               // SA = adapter MAC
     memcpy(f + 16, fApBssid, 6);                    // BSSID = AP
     f[24] = 0x00; f[25] = 0x00;                     // algorithm: open system
     f[26] = 0x01; f[27] = 0x00;                     // sequence 1
@@ -1517,7 +1518,7 @@ IOReturn RtlWifiDriver::txAssoc(uint8_t channel, uint8_t rate, char tag) {
     memset(f, 0, sizeof(f));
     f[0] = 0x00;
     memcpy(f + 4, fApBssid, 6);
-    memcpy(f + 10, &fEfuse[0xd7], 6);
+    memcpy(f + 10, fMac, 6);
     memcpy(f + 16, fApBssid, 6);
     uint16_t n = 24;
     uint16_t cap = static_cast<uint16_t>((fApCap & 0x0420u) | 0x0001u | (fIsEncrypted ? 0x0010u : 0x0000u));
@@ -1614,7 +1615,7 @@ IOReturn RtlWifiDriver::txEapolMsg2(uint8_t channel, char tag) {
     memset(f, 0, sizeof(f));
     f[0] = 0x08; f[1] = 0x01;                       // data frame, to DS
     memcpy(f + 4, fApBssid, 6);                     // addr1 = AP
-    memcpy(f + 10, &fEfuse[0xd7], 6);               // addr2 = SA
+    memcpy(f + 10, fMac, 6);               // addr2 = SA
     memcpy(f + 16, fApBssid, 6);                    // addr3 = DA (the authenticator)
     static const uint8_t kSnap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e};
     memcpy(f + 24, kSnap, 8);
@@ -1643,7 +1644,7 @@ void RtlWifiDriver::runHandshake(uint8_t ch) {
     fRxWaitMs = 1500;                      // an AP that got no valid answer repeats message 1 after a second
     read_random(fSnonce, sizeof(fSnonce)); // V29.2: keep SNonce stable across Msg2 retries
     for (attempt = 1; attempt <= 4; attempt++) {
-        rtlcrypto::derive_ptk(fPmk, fApBssid, &fEfuse[0xd7], fAnonce, fSnonce, fPtk);
+        rtlcrypto::derive_ptk(fPmk, fApBssid, fMac, fAnonce, fSnonce, fPtk);
         fHavePtk = true;
         fHaveMsg3 = false;
         fNewMsg1 = false;
@@ -1714,7 +1715,7 @@ void RtlWifiDriver::runDhcpTest(uint8_t ch) {
     memset(f, 0, sizeof(f));
     f[0] = 0x08; f[1] = 0x41;                       // data frame, to DS, protected
     memcpy(f + 4, fApBssid, 6);                     // addr1 = AP (receiver)
-    memcpy(f + 10, &fEfuse[0xd7], 6);               // addr2 = SA
+    memcpy(f + 10, fMac, 6);               // addr2 = SA
     memset(f + 16, 0xff, 6);                        // addr3 = DA: broadcast
     // f[24..31]: CCMP header (IV) with the packet number, filled in before every send. mac80211 builds it in software
     // when a key has IEEE80211_KEY_FLAG_GENERATE_IV (set by rtl8xxxu); the chip only encrypts and appends the MIC.
@@ -1735,11 +1736,11 @@ void RtlWifiDriver::runDhcpTest(uint8_t ch) {
     uint8_t *b = u + 8;
     b[0] = 1; b[1] = 1; b[2] = 6;                   // BOOTREQUEST, Ethernet, hlen 6
     memcpy(b + 4, kDhcpXid, 4);
-    memcpy(b + 28, &fEfuse[0xd7], 6);               // chaddr; broadcast flag left 0: unicast reply expected
+    memcpy(b + 28, fMac, 6);               // chaddr; broadcast flag left 0: unicast reply expected
     b[236] = 0x63; b[237] = 0x82; b[238] = 0x53; b[239] = 0x63;
     uint8_t *o = b + 240;
     *o++ = 53; *o++ = 1; *o++ = 1;                  // DHCP Discover
-    *o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, &fEfuse[0xd7], 6); o += 6;   // client id
+    *o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, fMac, 6); o += 6;   // client id
     *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 15;         // parameter request list
     *o++ = 255;
     uint16_t flen = (uint16_t)(24 + 8 + 8 + ipLen); // 327: header, CCMP header, LLC/SNAP, IP packet
@@ -1788,7 +1789,7 @@ IOReturn RtlWifiDriver::txEapolMsg4(uint8_t channel, char tag) {
     memset(f, 0, sizeof(f));
     f[0] = 0x08; f[1] = 0x01;                       // data frame, to DS
     memcpy(f + 4, fApBssid, 6);
-    memcpy(f + 10, &fEfuse[0xd7], 6);
+    memcpy(f + 10, fMac, 6);
     memcpy(f + 16, fApBssid, 6);
     static const uint8_t kSnap[8] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e};
     memcpy(f + 24, kSnap, 8);
@@ -2141,8 +2142,8 @@ void RtlWifiDriver::handleGtkRekey(const uint8_t *eapol, size_t len) {
     ethHdr[12] = 0x88; ethHdr[13] = 0x8E;
     fTxPn++;
     uint16_t hlen = fApHasWmm
-        ? rtl8188f::writeQosDataHeader(frame, ethHdr, fApBssid, &fEfuse[0xd7], true, fTxPn, 0)
-        : rtl8188f::writeLegacyDataHeader(frame, ethHdr, fApBssid, &fEfuse[0xd7], true, fTxPn);
+        ? rtl8188f::writeQosDataHeader(frame, ethHdr, fApBssid, fMac, true, fTxPn, 0)
+        : rtl8188f::writeLegacyDataHeader(frame, ethHdr, fApBssid, fMac, true, fTxPn);
     uint16_t elen = rtl8188f::buildEapolGroupKeyMsg2(frame + hlen, sizeof(frame) - hlen, res.replayCounter, fPtk);
     if (elen > 0) {
         const int32_t seq = fApHasWmm ? fTxSeq : -1;
@@ -2157,10 +2158,17 @@ void RtlWifiDriver::sendDeauth() {
     if (!fKeysUp || !fHaveAp) return;
     uint8_t f[26] = {0xc0};
     memcpy(f + 4, fApBssid, 6);
-    memcpy(f + 10, &fEfuse[0xd7], 6);
+    memcpy(f + 10, fMac, 6);
     memcpy(f + 16, fApBssid, 6);
     f[24] = 3;                                         // reason: the station is leaving
     txMgmt(f, sizeof(f), 0x04, fApChannel, 0);
+}
+
+// The address the AP knows us by. Only while not connected.
+void RtlWifiDriver::setStationMac(const uint8_t *mac) {
+    if (memcmp(fMac, mac, 6) == 0) return;
+    memcpy(fMac, mac, 6);
+    for (uint16_t k = 0; k < 6; k++) wr8(0x0610 + k, fMac[k]);   // REG_MACID
 }
 
 bool RtlWifiDriver::connectToCurrentTarget() {
@@ -2610,7 +2618,7 @@ bool RtlWifiDriver::mayTransmit() {
     if (!fTxBa.wantsStart() || !fRxRunning || !fTxBaTimer || fTxNeedsReset || fTxHiNeedsReset) return true;
     if (fTxBeRing.inflight() > 0) return false;
     uint8_t req[33];
-    const uint16_t len = rtl8188f::buildAddbaRequest(req, sizeof(req), fApBssid, &fEfuse[0xd7], fTxBa.begin(), 0, fTxSeq);
+    const uint16_t len = rtl8188f::buildAddbaRequest(req, sizeof(req), fApBssid, fMac, fTxBa.begin(), 0, fTxSeq);
     if (txMgmtAsync(req, len, 0x04) != kIOReturnSuccess) { stopTxBa(false, 0); return true; }
     fTxBaTimer->setTimeoutMS(rtl8188f::TxBaSession::kResponseMs);
     return false;
@@ -2622,7 +2630,7 @@ void RtlWifiDriver::stopTxBa(bool tellAp, uint16_t reason) {
     fTxBaFailed++;
     if (!tellAp) return;
     uint8_t f[30];
-    txMgmtAsync(f, rtl8188f::buildDelba(f, sizeof(f), fApBssid, &fEfuse[0xd7], 0, reason), 0x04);
+    txMgmtAsync(f, rtl8188f::buildDelba(f, sizeof(f), fApBssid, fMac, 0, reason), 0x04);
 }
 
 void RtlWifiDriver::onTxBaTimer(IOTimerEventSource *) {
@@ -2657,8 +2665,8 @@ void RtlWifiDriver::sendPacket(mbuf_t packet) {
     RtlTxSlot &slot = fTxBeRing.slot(static_cast<uint32_t>(slotIdx));
     fTxPn++;
     uint16_t hlen = fApHasWmm
-        ? rtl8188f::writeQosDataHeader(slot.buf + rtl8188f::kTxDescSize, hdrPeek, fApBssid, &fEfuse[0xd7], fIsEncrypted, fTxPn, 0)
-        : rtl8188f::writeLegacyDataHeader(slot.buf + rtl8188f::kTxDescSize, hdrPeek, fApBssid, &fEfuse[0xd7], fIsEncrypted, fTxPn);
+        ? rtl8188f::writeQosDataHeader(slot.buf + rtl8188f::kTxDescSize, hdrPeek, fApBssid, fMac, fIsEncrypted, fTxPn, 0)
+        : rtl8188f::writeLegacyDataHeader(slot.buf + rtl8188f::kTxDescSize, hdrPeek, fApBssid, fMac, fIsEncrypted, fTxPn);
     if (fApHasWmm) rtl8188f::putLe16(slot.buf + rtl8188f::kTxDescSize + 22, static_cast<uint16_t>(fTxSeq << 4));
     size_t payloadLen = pktlen - 14;
     mbuf_copydata(packet, 14, payloadLen, slot.buf + rtl8188f::kTxDescSize + hlen);
@@ -2974,7 +2982,7 @@ void RtlWifiDriver::handleBaAction(const uint8_t *f, uint32_t n) {
         } else {
             fTxBaFailed++;
             uint8_t end[30];
-            if (a.status == 0) txMgmtAsync(end, rtl8188f::buildDelba(end, sizeof(end), fApBssid, &fEfuse[0xd7], 0, 1), 0x04);
+            if (a.status == 0) txMgmtAsync(end, rtl8188f::buildDelba(end, sizeof(end), fApBssid, fMac, 0, 1), 0x04);
         }
         pumpTx();
         return;
@@ -2994,7 +3002,7 @@ void RtlWifiDriver::handleBaAction(const uint8_t *f, uint32_t n) {
     fBaRequests++;
     const bool accept = a.immediate && a.tid < kBaTids && fKeysUp;
     uint8_t rsp[33];
-    const uint16_t len = rtl8188f::buildAddbaResponse(rsp, sizeof(rsp), fApBssid, &fEfuse[0xd7], a, accept);
+    const uint16_t len = rtl8188f::buildAddbaResponse(rsp, sizeof(rsp), fApBssid, fMac, a, accept);
     if (txMgmtAsync(rsp, len, 0x04) != kIOReturnSuccess) return; // the AP asks again
     if (!accept) { fBaDeclined++; return; }
     fBaAccepted++;
@@ -3036,13 +3044,13 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
     if (fc0 == 0x80 && memcmp(f + 16, fApBssid, 6) == 0) {
         fBeaconSeen = true; return false;
     }
-    if (fc0 == 0xD0 && memcmp(f + 10, fApBssid, 6) == 0 && memcmp(f + 4, &fEfuse[0xd7], 6) == 0) {
+    if (fc0 == 0xD0 && memcmp(f + 10, fApBssid, 6) == 0 && memcmp(f + 4, fMac, 6) == 0) {
         handleBaAction(f, n);
         return false;
     }
     if (rtl8188f::isDeauthOrDisassoc(fc0) && memcmp(f + 10, fApBssid, 6) == 0) {
         static const uint8_t kBcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-        bool forUs = (memcmp(f + 4, &fEfuse[0xd7], 6) == 0) || (memcmp(f + 4, kBcast, 6) == 0);
+        bool forUs = (memcmp(f + 4, fMac, 6) == 0) || (memcmp(f + 4, kBcast, 6) == 0);
         if (forUs) {
             fKeysUp = false; enterRecovery();
             endBaSessions();
@@ -3052,7 +3060,7 @@ bool RtlWifiDriver::rxFrame(const uint8_t *f, uint32_t n, uint32_t d0) {
     }
 
     if (n < 32 || ((fc0 >> 2) & 3) != 2 || (fc0 & 0x40) || (fc1 & 3) != 2) return false;
-    if (memcmp(f + 10, fApBssid, 6) != 0 || memcmp(f + 16, &fEfuse[0xd7], 6) == 0) return false;
+    if (memcmp(f + 10, fApBssid, 6) != 0 || memcmp(f + 16, fMac, 6) == 0) return false;
 
     bool isQos = (fc0 & 0x80) != 0;
     uint32_t hl = isQos ? 26u : 24u;
@@ -3277,7 +3285,7 @@ IOReturn RtlWifiDriver::nativeScan(RtlNativeBssList *out, uint32_t channelMask) 
 // driver's own reconnect stays off.
 IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
     if (!join || !getCommandGate() || join->ssidLen == 0 || join->ssidLen > RTL_WIFI_MAX_SSID_LEN ||
-        join->channel < 1 || join->channel > 13) return kIOReturnBadArgument;
+        join->channel < 1 || join->channel > 13 || (join->mac[0] & 1)) return kIOReturnBadArgument;
     return getCommandGate()->runAction([](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
         auto *j = static_cast<RtlNativeJoin *>(arg0);
@@ -3287,6 +3295,7 @@ IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
         d->fWantLink = false;
         d->stopRx();
         d->sendDeauth();
+        d->setStationMac(j->mac);
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0);
         memset(d->fTargetSsid, 0, sizeof(d->fTargetSsid));
@@ -3385,6 +3394,7 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
         d->fTargetChannel = 0;
         d->stopRx();
         d->sendDeauth();
+        d->setStationMac(&d->fEfuse[0xd7]);
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0); // Force macOS configd LINK DOWN -> UP for fresh DHCP
         memset(d->fTargetSsid, 0, sizeof(d->fTargetSsid));

@@ -125,6 +125,7 @@ bool RtlWifiNative::start(IOService *provider) {
         return false;
     }
     wcl::makeSeparateMac(fMac);
+    setStationMac(fMac);
     fScan = static_cast<RtlNativeBssList *>(IOMallocZero(sizeof(RtlNativeBssList)));
     fScanCall = thread_call_allocate(&RtlWifiNative::scanThread, this);
     fWork = static_cast<RtlNativeJoin *>(IOMallocZero(sizeof(RtlNativeJoin)));
@@ -386,6 +387,7 @@ IOReturn RtlWifiNative::startJoin(const void *request) {
             get32(request, 0x14), get32(request, 0x48), get32(request, 0x44));
         return kIOReturnUnsupported;
     }
+    memcpy(fRequest.mac, fStationMac, sizeof(fRequest.mac));
     fScanAborted = true;
     fTurn++;
     fLinkOps |= kJoin;
@@ -679,6 +681,13 @@ IOReturn RtlWifiNativeInterface::setWCL_SCAN_REQ(apple80211ScanRequest *request)
 
 IOReturn RtlWifiNativeInterface::setWCL_SCAN_ABORT(void *) {
     fOwner->abortScan();
+    return kIOReturnSuccess;
+}
+
+// Called when macOS gives enX another address, for example a private one for a network. The next join uses it.
+IOReturn RtlWifiNativeInterface::setMacAddress(ether_addr &mac) {
+    if (mac.octet[0] & 1) return kIOReturnBadArgument;
+    fOwner->setStationMac(mac.octet);
     return kIOReturnSuccess;
 }
 

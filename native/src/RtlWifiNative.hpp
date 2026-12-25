@@ -53,6 +53,7 @@ public:
     void     quiesce();                 // no scan is started or reported from here on
     bool     poweredOn() const { return fPowerOn; }
     const uint8_t *mac() const { return fMac; }
+    void     setStationMac(const uint8_t *mac) { memcpy(fStationMac, mac, 6); }
     const char    *country() const { return fCountry; }
 
 private:
@@ -97,7 +98,7 @@ private:
     uint32_t                fLinkOps, fTurn;       // fTurn changes when the attempt in progress no longer matters
     volatile bool           fJoined;
     bool                    fPowerOn;
-    uint8_t                 fMac[6];
+    uint8_t                 fMac[6], fStationMac[6];   // the card's own, and the one macOS wants used on the next network
     char                    fCountry[3];
 };
 
@@ -120,7 +121,7 @@ public:
     UInt32 pendingPackets(unsigned char) override { return 0; }
     UInt32 packetSpace(unsigned char) override { return kQueueDepth; }
 
-    IOReturn setMacAddress(ether_addr &) override { return kIOReturnSuccess; }   // the chip keeps its own address
+    IOReturn setMacAddress(ether_addr &) override;
     IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
     IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
     IOReturn getCHANNELS_INFO(apple80211_channels_info *) override;

@@ -16,7 +16,8 @@
 // callPlatformFunction names understood by RtlWifiNativeNub
 #define RTL_NATIVE_FN_MAC  "RtlWifiNative.Mac"     // param1: uint8_t[6]
 #define RTL_NATIVE_FN_SCAN "RtlWifiNative.Scan"    // param1: RtlNativeBssList *, param2: channel mask. Blocks.
-#define RTL_NATIVE_FN_JOIN "RtlWifiNative.Join"    // param1: RtlNativeJoin *. Blocks until joined or failed.
+// The number goes up with every change of RtlNativeJoin, so that kexts of different builds refuse each other
+#define RTL_NATIVE_FN_JOIN "RtlWifiNative.Join2"   // param1: RtlNativeJoin *. Blocks until joined or failed.
 #define RTL_NATIVE_FN_LEAVE "RtlWifiNative.Leave"
 #define RTL_NATIVE_FN_LINKED "RtlWifiNative.Linked"   // success while the network joined last is still up
 #define RTL_NATIVE_FN_WORKLOOP "RtlWifiNative.WorkLoop"   // param1 IOWorkLoop *, or null: what the nub's getWorkLoop() returns
@@ -46,6 +47,7 @@ struct RtlNativeJoin {
     uint8_t  channel;
     uint8_t  encrypted;           // WPA2-PSK with this key, or an open network
     uint8_t  pmk[32];
+    uint8_t  mac[6];              // our address on this network
     uint32_t stage;               // out: how far it got, RtlNativeJoinStage
     RtlNativeBss bss;             // out: the network joined
 };
