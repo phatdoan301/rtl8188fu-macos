@@ -116,6 +116,8 @@ class RtlWifiDriver : public IOEthernetController {
     rtl8188f::LinkRate fTxRate, fRxRate;         // as reported by the firmware; of the last data frame from the AP
     rtl8188f::LinkRate linkRate() const { return fTxRate.mbps() ? fTxRate : fRxRate; }   // until the first report
     rtl8188f::CfoTracker    fCfo;
+    rtl8188f::SignalLevel   fSignalLevel;
+    void     sendRateMask();
     uint8_t  fCrystalCap;
     bool     fAtcOn;
     void     writeCrystalCap(uint8_t cap);
