@@ -3393,7 +3393,22 @@ bool RtlWifiDriver::willTerminate(IOService *provider, IOOptionBits options) {
     return super::willTerminate(provider, options);
 }
 
+// Ends all transfers, waits for whoever is using the driver and gives the USB interface back. Safe to repeat.
+void RtlWifiDriver::closeUsb() {
+    if (fPipeIn)   fPipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
+    if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
+    if (fPipeOut2) fPipeOut2->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
+    waitForUsers();
+    OSSafeReleaseNULL(fPipeIn);
+    OSSafeReleaseNULL(fPipeOut2);
+    OSSafeReleaseNULL(fPipeOut3);
+    if (fInterface) { fInterface->close(this); fInterface = nullptr; }
+}
+
+// IOKit calls stop() only once we have closed the USB interface. Closing it in stop() alone left every unplugged
+// driver behind for good.
 bool RtlWifiDriver::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+    closeUsb();
     return super::didTerminate(provider, options, defer);
 }
 
@@ -3402,10 +3417,7 @@ void RtlWifiDriver::stop(IOService *provider) {
     fNetifEnabled = false;
     PMstop();
     fTxBeRing.setStopped(true); fTxHiRing.setStopped(true);
-    if (fPipeIn)   fPipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
-    if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
-    if (fPipeOut2) fPipeOut2->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
-    waitForUsers();                                              // before the timers and pipes they use are freed
+    closeUsb();                                                  // before the timers and buffers its users need are freed
     if (fWatchdogTimer) {
         fWatchdogTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWatchdogTimer);
@@ -3436,11 +3448,7 @@ void RtlWifiDriver::stop(IOService *provider) {
     fTxBeRing.destroy(); fTxHiRing.destroy();
     fPmkCache.clear();
     if (fTxFrame)   { IOFree(fTxFrame, 1600); fTxFrame = nullptr; }
-    if (fPipeIn)    { fPipeIn->release();    fPipeIn = nullptr; }
-    if (fPipeOut2)  { fPipeOut2->release();  fPipeOut2 = nullptr; }
-    if (fPipeOut3)  { fPipeOut3->release();  fPipeOut3 = nullptr; }
     if (fNetif)     { detachInterface(fNetif); fNetif->release(); fNetif = nullptr; }
-    if (fInterface) { fInterface->close(this); fInterface = nullptr; }
     IOLog("RtlWifi: V29.4 stopped cleanly\n");
     super::stop(provider);
 }
