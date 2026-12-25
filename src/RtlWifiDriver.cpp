@@ -1106,6 +1106,15 @@ void RtlWifiDriver::initStatistics() {
 // and reports counts, the first frame bytes and the SSID of the first beacon as properties.
 static const uint8_t kDhcpXid[4] = {0x52, 0x54, 0x4c, 0x38};   // DHCP transaction id used by the test
 
+static uint64_t uptimeMs() {
+    uint64_t now, ns;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    return ns / 1000000;
+}
+
+// Listens for fRxWaitMs, or until what the caller waits for has arrived. The limit is a time and not a number of
+// frames: on a busy channel, frames of other networks used up such a limit before the AP could answer.
 void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
     if (!fPipeIn) return;
     const uint32_t kBuf = 16384;
@@ -1122,13 +1131,16 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
     uint32_t icvErr = 0, deauth = 0, deauthReason = 0xffff, dhcpReplies = 0, protMcs = 0xff, protIvLen = 0xff;
     char key[48];
 
-    for (int n = 0; n < (int)fRxLoops && !fStopping; n++) {
+    const uint64_t start = uptimeMs();
+    for (uint64_t spent = 0; spent < fRxWaitMs && !fStopping; spent = uptimeMs() - start) {
         uint32_t got = 0;
-        IOReturn r = fPipeIn->io(md, kBuf, got, 150);
+        const uint64_t left = fRxWaitMs - spent;
+        IOReturn r = fPipeIn->io(md, kBuf, got, left < 150 ? (uint32_t)left : 150);
         if (r == kIOReturnTimeout) { timeouts++; continue; }
         if (r != kIOReturnSuccess) {
             other++; lastErr = (uint32_t)r;
             if (usbErrorHaltsPipe(r)) fPipeIn->clearStall(true);
+            IOSleep(5);                                        // unplugged: do not spin until the time is up
             continue;
         }
         if (got < 24) { other++; continue; }
@@ -1627,6 +1639,7 @@ void RtlWifiDriver::runHandshake(uint8_t ch) {
     if (!fHaveMsg1) { setProperty("hs-status", "no EAPOL message 1"); return; }
     int attempt = 0;
     IOReturn r = kIOReturnSuccess;
+    fRxWaitMs = 1500;                      // an AP that got no valid answer repeats message 1 after a second
     read_random(fSnonce, sizeof(fSnonce)); // V29.2: keep SNonce stable across Msg2 retries
     for (attempt = 1; attempt <= 4; attempt++) {
         rtlcrypto::derive_ptk(fPmk, fApBssid, &fEfuse[0xd7], fAnonce, fSnonce, fPtk);
@@ -1731,7 +1744,7 @@ void RtlWifiDriver::runDhcpTest(uint8_t ch) {
 
     fHaveOffer = false;
     fStopOnOffer = true;
-    fRxLoops = 25;                                  // about 2.5 s per round (a beacon every ~100 ms keeps reads returning)
+    fRxWaitMs = 2500;
     IOReturn r = kIOReturnSuccess;
     int sent = 0;
     char offerRound = 0;
@@ -1748,7 +1761,6 @@ void RtlWifiDriver::runDhcpTest(uint8_t ch) {
         if (fHaveOffer) offerRound = tg;
     }
     fStopOnOffer = false;
-    fRxLoops = 10;
     setProperty("dhcp-sent", (uint64_t)sent, 8);
     setProperty("dhcp-tx-status", (uint64_t)(uint32_t)r, 32);
     setProperty("dhcp-offer", fHaveOffer ? kOSBooleanTrue : kOSBooleanFalse);
@@ -2123,6 +2135,17 @@ void RtlWifiDriver::handleGtkRekey(const uint8_t *eapol, size_t len) {
     rtlcrypto::secure_zero(&res, sizeof(res));
 }
 
+// Without it the AP keeps the old session and its key, which can get in the way of joining again
+void RtlWifiDriver::sendDeauth() {
+    if (!fKeysUp || !fHaveAp) return;
+    uint8_t f[26] = {0xc0};
+    memcpy(f + 4, fApBssid, 6);
+    memcpy(f + 10, &fEfuse[0xd7], 6);
+    memcpy(f + 16, fApBssid, 6);
+    f[24] = 3;                                         // reason: the station is leaving
+    txMgmt(f, sizeof(f), 0x04, fApChannel, 0);
+}
+
 bool RtlWifiDriver::connectToCurrentTarget() {
     if (!fPipeIn || fTargetSsidLen == 0 || fStopping) return false;
     flushTx();                                         // packets of the previous connection
@@ -2149,7 +2172,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     }
     fStopOnAp = true;
     if (cachedCh >= 1 && cachedCh <= 13 && setChannel20(cachedCh) == kIOReturnSuccess) {
-        fRxLoops = 30;
+        fRxWaitMs = 1000;                              // about ten beacons
         if (cachedCh <= 11) {
             txProbeRequest(cachedCh, 0x04, 0, true); IOSleep(8);
             txProbeRequest(cachedCh, 0x00, 0, true); IOSleep(8);
@@ -2157,7 +2180,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
         rxProbe(cachedCh, 'a');
     }
     if (!fHaveAp) {
-        fRxLoops = 20;
+        fRxWaitMs = 400;
         static const uint8_t kProbeCh[] = {1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13};
         for (unsigned k = 0; k < sizeof(kProbeCh) && !fStopping; k++) {
             uint8_t ch = kProbeCh[k];
@@ -2171,7 +2194,6 @@ bool RtlWifiDriver::connectToCurrentTarget() {
         }
     }
     fStopOnAp = false;
-    fRxLoops = 10;
     if (!fHaveAp) { fDriverState = kRtlStateDisconnected; return false; }
 
     if (setChannelBw(fApChannel, 0) != kIOReturnSuccess) {
@@ -2184,17 +2206,17 @@ bool RtlWifiDriver::connectToCurrentTarget() {
 
     fAuthOk = false;
     fStopOnAuth = true;
-    txAuth(fApChannel, 0x04, 0); IOSleep(10);
-    rxProbe(fApChannel, 'e');
-    if (!fAuthOk) {
-        txAuth(fApChannel, 0x00, 0); IOSleep(10);
-        rxProbe(fApChannel, 'c');
+    fRxWaitMs = 300;
+    for (int a = 0; a < 5 && !fAuthOk && !fStopping; ++a) {   // every second attempt at 1 Mbps, which reaches further
+        txAuth(fApChannel, (a & 1) ? 0x00 : 0x04, 0);
+        rxProbe(fApChannel, 'e');
     }
     fStopOnAuth = false;
     if (!fAuthOk) { fDriverState = kRtlStateDisconnected; return false; }
 
     fAssocOk = false;
-    for (int a = 0; a < 3 && !fAssocOk; ++a) {
+    fRxWaitMs = 1000;
+    for (int a = 0; a < 3 && !fAssocOk && !fStopping; ++a) {
         uint8_t rate = (a == 2) ? 0x00 : 0x04;
         txAssoc(fApChannel, rate, 0);
         IOSleep(10);
@@ -2209,11 +2231,10 @@ bool RtlWifiDriver::connectToCurrentTarget() {
 
     if (fIsEncrypted) {
         if (!fHaveMsg1) {
-            fRxLoops = 15;
+            fRxWaitMs = 1500;
             fStopOnMsg1 = true;
             rxProbe(fApChannel, 'f');
             fStopOnMsg1 = false;
-            fRxLoops = 10;
         }
         runHandshake(fApChannel);
     } else {
@@ -2252,7 +2273,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fPipeIn = fPipeOut2 = fPipeOut3 = nullptr;
     fHaveAp = false; fHavePmk = fHavePtk = fHaveMsg1 = fStopOnMsg1 = false;
     fHaveMsg3 = false; fMsg3Len = 0; fStopOnMsg3 = false;
-    fRxLoops = 10; fStopOnOffer = fHaveOffer = fOfferProt = fOfferBcast = false;
+    fRxWaitMs = 1000; fStopOnOffer = fHaveOffer = fOfferProt = fOfferBcast = false;
     fMsg3Retx = 0; fTxPn = 0; fNetif = nullptr; fNetStats = nullptr;
     fNetifEnabled = fKeysUp = false; fIsEncrypted = true; fApSecOffset = 0;
     fNetTxDropped = 0;
@@ -3231,6 +3252,7 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
         const uint32_t epoch = ++d->fUserEpoch;
         d->fWantLink = false;
         d->stopRx();
+        d->sendDeauth();
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0); // Force macOS configd LINK DOWN -> UP for fresh DHCP
         memset(d->fTargetSsid, 0, sizeof(d->fTargetSsid));
@@ -3275,6 +3297,7 @@ IOReturn RtlWifiDriver::ucDisconnect() {
         d->fUserEpoch++;
         d->fWantLink = false;                     // user ended the link: no automatic reconnect
         d->stopRx();
+        d->sendDeauth();
         d->fKeysUp = false; d->fHaveAp = false;
         d->fDriverState = kRtlStateDisconnected;
         d->setBssidFilter(false);
