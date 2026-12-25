@@ -229,6 +229,19 @@ class RtlWifiDriver : public IOEthernetController {
     void     setCrystalCap(uint8_t cap);
     void     scanAll();
 
+    // USB calls that wait open the work loop's gate, so stop() can run while a scan, a connection attempt or the
+    // watchdog is in the middle of one. Each of these holds a Busy; stop() waits for them before it frees anything.
+    volatile bool    fStopping = false;
+    volatile int32_t fBusy = 0;                  // changed with the gate closed only
+    struct Busy {
+        explicit Busy(RtlWifiDriver *d) : fD(d) { fD->fBusy = fD->fBusy + 1; }
+        ~Busy() { fD->fBusy = fD->fBusy - 1; }
+        Busy(const Busy &) = delete;
+        Busy &operator=(const Busy &) = delete;
+        RtlWifiDriver *fD;
+    };
+    void     waitForUsers();
+
     // eFuse (rtl8xxxu_read_efuse8 / rtl8xxxu_read_efuse)
     IOReturn readEfuse8(uint16_t offset, uint8_t *data);
     IOReturn readEfuse();

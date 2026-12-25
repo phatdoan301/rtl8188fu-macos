@@ -1122,7 +1122,7 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
     uint32_t icvErr = 0, deauth = 0, deauthReason = 0xffff, dhcpReplies = 0, protMcs = 0xff, protIvLen = 0xff;
     char key[48];
 
-    for (int n = 0; n < (int)fRxLoops; n++) {
+    for (int n = 0; n < (int)fRxLoops && !fStopping; n++) {
         uint32_t got = 0;
         IOReturn r = fPipeIn->io(md, kBuf, got, 150);
         if (r == kIOReturnTimeout) { timeouts++; continue; }
@@ -1948,12 +1948,12 @@ void RtlWifiDriver::scanAll() {
     unsigned n = 0;
     uint32_t frames = 0;
 
-    for (uint8_t ch = 1; ch <= 13; ch++) {
+    for (uint8_t ch = 1; ch <= 13 && !fStopping; ch++) {
         if (setChannel20(ch) != kIOReturnSuccess) continue;
         txProbeRequest(ch, 0x04, 'a', false); IOSleep(5);
         txProbeRequest(ch, 0x00, 'a', false); IOSleep(5);
         int idle = 0;
-        for (int i = 0; i < 35 && idle < 3; i++) {
+        for (int i = 0; i < 35 && idle < 3 && !fStopping; i++) {
             uint32_t got = 0;
             IOReturn r = fPipeIn->io(md, kBuf, got, 100);
             if (r == kIOReturnTimeout) { idle++; continue; }
@@ -2124,7 +2124,7 @@ void RtlWifiDriver::handleGtkRekey(const uint8_t *eapol, size_t len) {
 }
 
 bool RtlWifiDriver::connectToCurrentTarget() {
-    if (!fPipeIn || fTargetSsidLen == 0) return false;
+    if (!fPipeIn || fTargetSsidLen == 0 || fStopping) return false;
     flushTx();                                         // packets of the previous connection
     setBssidFilter(false);
     wr8(rtl8188f::kRegOfdm0XaAgc1, 0x20);
@@ -2159,7 +2159,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     if (!fHaveAp) {
         fRxLoops = 20;
         static const uint8_t kProbeCh[] = {1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13};
-        for (unsigned k = 0; k < sizeof(kProbeCh); k++) {
+        for (unsigned k = 0; k < sizeof(kProbeCh) && !fStopping; k++) {
             uint8_t ch = kProbeCh[k];
             if (ch == cachedCh || setChannel20(ch) != kIOReturnSuccess) continue;
             if (ch <= 11) {
@@ -2247,6 +2247,7 @@ void RtlWifiDriver::configureQueues() {
 }
 
 bool RtlWifiDriver::startHardware(IOService *provider) {
+    fStopping = false; fBusy = 0;
     fInterface = nullptr;
     fPipeIn = fPipeOut2 = fPipeOut3 = nullptr;
     fHaveAp = false; fHavePmk = fHavePtk = fHaveMsg1 = fStopOnMsg1 = false;
@@ -2400,6 +2401,8 @@ IOReturn RtlWifiDriver::setPowerState(unsigned long powerStateOrdinal, IOService
     auto fn = [](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
         unsigned long state = reinterpret_cast<unsigned long>(arg0);
+        if (d->fStopping) return kIOReturnSuccess;
+        Busy busy(d);
         if (state == 0) {
             d->stopRx();
             if (IOOutputQueue *q = d->getOutputQueue()) q->stop();
@@ -2460,6 +2463,8 @@ IOReturn RtlWifiDriver::setPromiscuousMode(bool) { return kIOReturnSuccess; }
 
 IOReturn RtlWifiDriver::enable(IONetworkInterface *) {
     if (fNetifEnabled) return kIOReturnSuccess;
+    if (fStopping) return kIOReturnNotReady;
+    Busy busy(this);
     fNetifEnabled = true;            // before the queue starts: outputPacket() checks it
     getOutputQueue()->setCapacity(128);
     getOutputQueue()->start();
@@ -2470,6 +2475,7 @@ IOReturn RtlWifiDriver::enable(IONetworkInterface *) {
 
 IOReturn RtlWifiDriver::disable(IONetworkInterface *) {
     if (!fNetifEnabled) return kIOReturnSuccess;
+    Busy busy(this);
     fNetifEnabled = false;
     stopRx();
     getOutputQueue()->stop();
@@ -3111,7 +3117,8 @@ bool RtlWifiDriver::reinitHardware() {
 }
 
 void RtlWifiDriver::onWatchdogTick(IOTimerEventSource *sender) {
-    if (isInactive() || !fInterface) return;
+    if (isInactive() || !fInterface || fStopping) return;
+    Busy busy(this);
     if (fHavePendingGtk) {
         fHavePendingGtk = false;
         handleGtkRekey(fPendingGtk, fPendingGtkLen);
@@ -3142,7 +3149,7 @@ void RtlWifiDriver::onWatchdogTick(IOTimerEventSource *sender) {
     // an error raised while this handler ran must not wait for the next regular tick
     bool soon = ((fTxNeedsReset || fTxHiNeedsReset) && fTxRecoverRun == 0) ||
                 ((fRxNeedsReset || fRxRefill) && fRxRecoverRun == 0 && fDriverState == kRtlStateConnected);
-    if (sender) sender->setTimeoutMS(soon ? 10 : 2000);
+    if (sender && !fStopping) sender->setTimeoutMS(soon ? 10 : 2000);
 }
 
 // ---------- IOUserClient runtime API (all gated cleanly!) ----------
@@ -3179,6 +3186,8 @@ IOReturn RtlWifiDriver::ucGetStatus(RtlWifiStatus *out) {
 IOReturn RtlWifiDriver::ucStartScan() {
     auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
+        if (d->fStopping) return kIOReturnNotReady;
+        Busy busy(d);
         bool wasRunning = d->fRxRunning;
         if (wasRunning) d->stopRx();
         d->setBssidFilter(false);
@@ -3210,6 +3219,8 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
     auto fn = [](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
         const auto *r = static_cast<const RtlWifiConnectReq *>(arg0);
+        if (d->fStopping) return kIOReturnNotReady;
+        Busy busy(d);
         // The menu app also calls this after wake. If it repeats the network we are already trying to
         // get back to, a failed attempt must not cancel the automatic reconnect.
         const bool    sameTarget = d->fWantLink && r->ssidLen == d->fTargetSsidLen &&
@@ -3259,6 +3270,8 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
 IOReturn RtlWifiDriver::ucDisconnect() {
     auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
         auto *d = static_cast<RtlWifiDriver *>(owner);
+        if (d->fStopping) return kIOReturnNotReady;
+        Busy busy(d);
         d->fUserEpoch++;
         d->fWantLink = false;                     // user ended the link: no automatic reconnect
         d->stopRx();
@@ -3289,10 +3302,38 @@ IOReturn RtlWifiDriver::ucGetDiagnostics(RtlWifiDiagnostics *out) {
     return kIOReturnSuccess;
 }
 
+// Waits until no scan, connection attempt or watchdog run is using the driver, and up to 1 s for USB transfers.
+// IOKit calls stop() with the gate closed. The others need it to finish, so it has to be open while waiting:
+// commandSleep() does that, IOSleep() would block them for good.
+void RtlWifiDriver::waitForUsers() {
+    IOCommandGate *gate = getCommandGate();
+    if (!gate) return;
+    gate->runAction([](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        auto *g = static_cast<IOCommandGate *>(arg0);
+        for (int i = 0; d->fBusy > 0 || (i < 100 && (d->fTxBeRing.inflight() > 0 || d->fTxHiRing.inflight() > 0 ||
+                                                     d->fRxInflight > 0)); i++) {
+            AbsoluteTime until;
+            clock_interval_to_deadline(10, kMillisecondScale, &until);
+            g->commandSleep(const_cast<int32_t *>(&d->fBusy), until, THREAD_UNINT);
+        }
+        return kIOReturnSuccess;
+    }, gate);
+}
+
 bool RtlWifiDriver::willTerminate(IOService *provider, IOOptionBits options) {
+    fStopping = true;
     fNetifEnabled = false;
     fTxBeRing.setStopped(true); fTxHiRing.setStopped(true);
-    stopRx();
+    // stopRx() drops held packets, which the receive path and the reorder timer use under the gate
+    if (IOCommandGate *g = getCommandGate()) {
+        g->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            static_cast<RtlWifiDriver *>(owner)->stopRx();
+            return kIOReturnSuccess;
+        });
+    } else {
+        stopRx();
+    }
     return super::willTerminate(provider, options);
 }
 
@@ -3301,8 +3342,14 @@ bool RtlWifiDriver::didTerminate(IOService *provider, IOOptionBits options, bool
 }
 
 void RtlWifiDriver::stop(IOService *provider) {
+    fStopping = true;
     fNetifEnabled = false;
     PMstop();
+    fTxBeRing.setStopped(true); fTxHiRing.setStopped(true);
+    if (fPipeIn)   fPipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    if (fPipeOut2) fPipeOut2->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    waitForUsers();                                              // before the timers and pipes they use are freed
     if (fWatchdogTimer) {
         fWatchdogTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWatchdogTimer);
@@ -3318,11 +3365,6 @@ void RtlWifiDriver::stop(IOService *provider) {
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fTxBaTimer);
         fTxBaTimer->release(); fTxBaTimer = nullptr;
     }
-    fTxBeRing.setStopped(true); fTxHiRing.setStopped(true);
-    if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
-    if (fPipeOut2) fPipeOut2->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
-    // Bug #4: Drain all in-flight async TX completions BEFORE destroying TX rings & locks!
-    for (int i = 0; i < 100 && (fTxBeRing.inflight() > 0 || fTxHiRing.inflight() > 0); i++) IOSleep(10);
     stopRx();
     for (uint32_t i = 0; i < rtl8188f::kRxRingSize; i++) {
         if (fRxMd[i]) { fRxMd[i]->release(); fRxMd[i] = nullptr; }
