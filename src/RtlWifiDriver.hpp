@@ -80,6 +80,7 @@ class RtlWifiDriver : public IOEthernetController {
     IOReturn txDataSec(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag, uint32_t secType, bool bmc, int32_t swSeq = -1);
     void     runDhcpTest(uint8_t channel);
     uint16_t fRxWaitMs;          // how long rxProbe() listens
+    uint8_t  fMsg1Repeats;       // times the AP repeated message 1 after our answer: it did not accept our key
     void     sendDeauth();
     bool     fStopOnOffer, fHaveOffer, fOfferProt, fOfferBcast;
     uint8_t  fOfferIp[4], fOfferSrv[4];

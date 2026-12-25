@@ -1652,6 +1652,7 @@ void RtlWifiDriver::runHandshake(uint8_t ch) {
         rxProbe(ch, 'g');
         fStopOnMsg3 = false;
         if (fHaveMsg3 || !fNewMsg1) break;                                 // got message 3, or nothing new arrived
+        fMsg1Repeats++;
     }
     setProperty("hs-msg2-status", (uint64_t)(uint32_t)r, 32);
     setProperty("hs-attempts", (uint64_t)attempt, 8);
@@ -2171,6 +2172,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     fDriverState = kRtlStateConnecting;
     fHaveAp = false;
     fHaveMsg1 = fHaveMsg3 = fNewMsg1 = false;
+    fMsg1Repeats = 0;
     endBaSessions();
     fSignal.reset();
     fCfo.begin(fEfuse[0xb9] & 0x3f);                   // start from the factory value, not from the last AP
@@ -2292,7 +2294,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fPipeIn = fPipeOut2 = fPipeOut3 = nullptr;
     fHaveAp = false; fHavePmk = fHavePtk = fHaveMsg1 = fStopOnMsg1 = false;
     fHaveMsg3 = false; fMsg3Len = 0; fStopOnMsg3 = false;
-    fRxWaitMs = 1000; fStopOnOffer = fHaveOffer = fOfferProt = fOfferBcast = false;
+    fRxWaitMs = 1000; fMsg1Repeats = 0; fStopOnOffer = fHaveOffer = fOfferProt = fOfferBcast = false;
     fMsg3Retx = 0; fTxPn = 0; fNetif = nullptr; fNetStats = nullptr;
     fNetifEnabled = fKeysUp = false; fIsEncrypted = true; fApSecOffset = 0;
     fNetTxDropped = 0;
@@ -3284,6 +3286,7 @@ IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
         d->fUserEpoch++;
         d->fWantLink = false;
         d->stopRx();
+        d->sendDeauth();
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0);
         memset(d->fTargetSsid, 0, sizeof(d->fTargetSsid));
@@ -3296,7 +3299,7 @@ IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
         d->fAuthOk = d->fAssocOk = false;
         const bool ok = d->connectToCurrentTarget();
         d->fWantLink = false;
-        j->stage = ok ? kRtlJoinDone : (d->fAssocOk ? kRtlJoinNoKeys : (d->fHaveAp ? kRtlJoinRefused : kRtlJoinNoAnswer));
+        j->stage = ok ? kRtlJoinDone : (d->fAssocOk && d->fMsg1Repeats >= 2 ? kRtlJoinNoKeys : (d->fHaveAp ? kRtlJoinRefused : kRtlJoinNoAnswer));
         if (!ok) return kIOReturnNotReady;
         static_assert(sizeof(d->fApIes) <= sizeof(j->bss.ies), "the elements have to fit");
         memcpy(j->bss.bssid, d->fApBssid, 6);
