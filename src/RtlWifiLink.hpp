@@ -101,6 +101,29 @@ private:
     int32_t fScaled = 0;
 };
 
+// A rate as the chip numbers them: 0-11 are 1 to 54 Mbps, 12-19 are MCS 0-7
+struct LinkRate {
+    uint8_t index = 0xff;                                        // unknown
+    bool    shortGi = false;
+
+    int32_t mcs() const { return index >= 12 && index < 20 ? index - 12 : -1; }
+    uint32_t mbps() const {                                      // 20 MHz, one stream, rounded down
+        static const uint8_t kLegacy[12] = {1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54};
+        static const uint8_t kLong[8]  = {6, 13, 19, 26, 39, 52, 58, 65};
+        static const uint8_t kShort[8] = {7, 14, 21, 28, 43, 57, 65, 72};
+        if (index < 12) return kLegacy[index];
+        return mcs() < 0 ? 0 : (shortGi ? kShort : kLong)[mcs()];
+    }
+};
+
+// The firmware's message about the rate it now sends at (rtl8723bu_c2h, C2H_8723B_RA_REPORT). False: another message.
+static inline bool parseRateReport(const uint8_t *p, uint32_t len, LinkRate &out) {
+    if (len < 3 || p[0] != 0x0c || (p[2] & 0x7f) > 19) return false;
+    out.index = p[2] & 0x7f;
+    out.shortGi = (p[2] & 0x80) != 0;
+    return true;
+}
+
 // Keeps our crystal on the frequency of the AP (rtl8xxxu_track_cfo). One step per call at most.
 class CfoTracker {
 public:

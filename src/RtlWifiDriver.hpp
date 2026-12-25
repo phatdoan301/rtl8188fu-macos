@@ -113,6 +113,8 @@ class RtlWifiDriver : public IOEthernetController {
     void     onTxBaTimer(IOTimerEventSource *sender);
     // Signal strength and frequency offset of the AP, handled in the watchdog
     rtl8188f::SignalAverage fSignal;
+    rtl8188f::LinkRate fTxRate, fRxRate;         // as reported by the firmware; of the last data frame from the AP
+    rtl8188f::LinkRate linkRate() const { return fTxRate.mbps() ? fTxRate : fRxRate; }   // until the first report
     rtl8188f::CfoTracker    fCfo;
     uint8_t  fCrystalCap;
     bool     fAtcOn;
@@ -169,6 +171,7 @@ class RtlWifiDriver : public IOEthernetController {
     uint32_t fUsbStallRecoveries;
     uint32_t fDriverState;
     int32_t  fLastRssiDbm;
+    uint32_t fTxRateReports;
     char     fTargetSsid[RTL_WIFI_MAX_SSID_LEN + 1];
     uint8_t  fTargetSsidLen;
     RtlWifiScanList fScanList;

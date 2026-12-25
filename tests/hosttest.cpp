@@ -465,6 +465,13 @@ int main() {
 
     // 21. Signal average, firmware report and frequency tracking
     {
+        rtl8188f::LinkRate rate;
+        assert(rate.mbps() == 0 && rate.mcs() == -1);
+        const uint8_t mcs7[] = {0x0c, 1, 0x80 | 19, 0}, ofdm54[] = {0x0c, 2, 11, 0}, other[] = {0x09, 3, 12, 0}, bad[] = {0x0c, 4, 20, 0};
+        assert(rtl8188f::parseRateReport(mcs7, 4, rate) && rate.mbps() == 72 && rate.mcs() == 7);
+        assert(!rtl8188f::parseRateReport(other, 4, rate) && !rtl8188f::parseRateReport(bad, 4, rate) &&
+               !rtl8188f::parseRateReport(ofdm54, 2, rate) && rate.mbps() == 72);
+        assert(rtl8188f::parseRateReport(ofdm54, 4, rate) && rate.mbps() == 54 && rate.mcs() == -1);
         rtl8188f::SignalAverage avg;
         assert(!avg.valid());
         avg.add(-60);
