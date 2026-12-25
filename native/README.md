@@ -13,7 +13,10 @@ loses more than half of its packets. System Settings still listed nothing: the c
 that its scans end with an event, so Apple's library asked for the results at once and failed. 0.1.7 declares it: every scan now ends
 normally and the settings pane receives the networks, after 18 to 20 s for all channels. The Mac panicked once (18:20 on 2026-12-25) after 0.1.6
 had run for 13 minutes: a bad pointer in the kernel's own zone tables, cause unknown.
-It implements scanning only. Joining a network and moving data are not written.
+0.2.0 adds joining, for open and WPA2 personal networks on 2.4 GHz. 0.2.1 joined a WPA2 network
+from System Settings on 2026-12-25 and the link stayed up. macOS picks the network and
+derives the key, RtlWifiDriver joins with it, and the data still goes through RtlWifiDriver's own interface (en0), under the adapter's own
+address: enX only gives itself a 169.254 address. Moving data through enX is not written.
 
 - It uses Apple's private classes (IO80211Family, IOSkywalkFamily, corecapture). Their layout changes between
   macOS builds, so the kext is generated for the running build and refuses to start on any other.
@@ -29,6 +32,6 @@ result with them slot by slot. `tools/dis.py` disassembles Apple's functions wit
 
 ## Parts
 
-- `src/RtlWifiNativeBridge.h`: all that the two kexts share. RtlWifiDriver keeps the USB adapter and scans on request.
-- `include/WclFormat.hpp`: scan requests, scan results and channel lists in the format of Apple's Wi-Fi layer.
+- `src/RtlWifiNativeBridge.h`: all that the two kexts share. RtlWifiDriver keeps the USB adapter and scans and joins on request.
+- `include/WclFormat.hpp`: scan and join requests, scan results, join events and channel lists in the format of Apple's Wi-Fi layer.
 - `src/RtlWifiNative.cpp`: the controller and its interface. Requests it does not support are logged by name.

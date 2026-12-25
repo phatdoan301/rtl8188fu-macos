@@ -1168,7 +1168,8 @@ void RtlWifiDriver::rxProbe(uint8_t channel, char tag) {
                     const uint8_t *sp = nullptr;
                     uint32_t ieAvail = got - (off + 36);
                     int sl = findIe(buf + off + 36, (uint16_t)(ieAvail > 640 ? 640 : ieAvail), 0, &sp);
-                    if (sl == (int)fTargetSsidLen && memcmp(sp, fTargetSsid, fTargetSsidLen) == 0) {
+                    if (sl == (int)fTargetSsidLen && memcmp(sp, fTargetSsid, fTargetSsidLen) == 0 &&
+                        (!fTargetChannel || memcmp(buf + off + 16, fTargetBssid, 6) == 0)) {
                         memcpy(fApBssid, buf + off + 16, 6);
                         uint32_t end = off + pktlen;               // RCR has APP_FCS=0 so HW already stripped FCS
                         if (end > got) end = got;
@@ -2164,8 +2165,8 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     writeAtc(true);
 
     // Check cached channel from fScanList first for instant lock-on
-    uint8_t cachedCh = 0;
-    for (uint32_t i = 0; i < fScanList.count && i < RTL_WIFI_MAX_SCAN_COUNT; ++i) {
+    uint8_t cachedCh = fTargetChannel;
+    for (uint32_t i = 0; !cachedCh && i < fScanList.count && i < RTL_WIFI_MAX_SCAN_COUNT; ++i) {
         if (fScanList.entries[i].ssidLen == fTargetSsidLen &&
             memcmp(fScanList.entries[i].ssid, fTargetSsid, fTargetSsidLen) == 0) {
             cachedCh = fScanList.entries[i].channel;
@@ -2181,7 +2182,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
         }
         rxProbe(cachedCh, 'a');
     }
-    if (!fHaveAp) {
+    if (!fHaveAp && !fTargetChannel) {
         fRxLoops = 20;
         static const uint8_t kProbeCh[] = {1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13};
         for (unsigned k = 0; k < sizeof(kProbeCh) && !fStopping; k++) {
@@ -3256,6 +3257,45 @@ IOReturn RtlWifiDriver::nativeScan(RtlNativeBssList *out, uint32_t channelMask) 
     return getCommandGate()->runAction(fn, out, &channelMask);
 }
 
+// Joins the access point macOS chose, with the key it derived. macOS also decides about joining again, so the
+// driver's own reconnect stays off.
+IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
+    if (!join || !getCommandGate() || join->ssidLen == 0 || join->ssidLen > RTL_WIFI_MAX_SSID_LEN ||
+        join->channel < 1 || join->channel > 13) return kIOReturnBadArgument;
+    return getCommandGate()->runAction([](OSObject *owner, void *arg0, void *, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        auto *j = static_cast<RtlNativeJoin *>(arg0);
+        if (d->fStopping) return kIOReturnNotReady;
+        Busy busy(d);
+        d->fUserEpoch++;
+        d->fWantLink = false;
+        d->stopRx();
+        d->fKeysUp = false;
+        d->setLinkStatus(kIONetworkLinkValid, 0);
+        memset(d->fTargetSsid, 0, sizeof(d->fTargetSsid));
+        memcpy(d->fTargetSsid, j->ssid, j->ssidLen);
+        d->fTargetSsidLen = j->ssidLen;
+        memcpy(d->fTargetBssid, j->bssid, 6);
+        d->fTargetChannel = j->channel;
+        d->fIsEncrypted = d->fHavePmk = j->encrypted != 0;
+        memcpy(d->fPmk, j->pmk, sizeof(d->fPmk));
+        d->fAuthOk = d->fAssocOk = false;
+        const bool ok = d->connectToCurrentTarget();
+        d->fWantLink = false;
+        j->stage = ok ? kRtlJoinDone : (d->fAssocOk ? kRtlJoinNoKeys : (d->fHaveAp ? kRtlJoinRefused : kRtlJoinNoAnswer));
+        if (!ok) return kIOReturnNotReady;
+        static_assert(sizeof(d->fApIes) <= sizeof(j->bss.ies), "the elements have to fit");
+        memcpy(j->bss.bssid, d->fApBssid, 6);
+        j->bss.channel = d->fApChannel;
+        j->bss.rssiDbm = static_cast<int8_t>(d->fLastRssiDbm);
+        j->bss.beaconInterval = 100;
+        j->bss.capability = d->fApCap;
+        j->bss.ieLen = d->fApIeLen;
+        memcpy(j->bss.ies, d->fApIes, d->fApIeLen);
+        return kIOReturnSuccess;
+    }, join);
+}
+
 // Publishes the nub that RtlWifiNative.kext matches on. Nothing else starts that kext.
 IOReturn RtlWifiDriver::ucEnableNative() {
     auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -3281,6 +3321,9 @@ IOReturn RtlWifiNativeNub::callPlatformFunction(const OSSymbol *name, bool wait,
     if (name->isEqualTo(RTL_NATIVE_FN_MAC)) return d->nativeMac(static_cast<uint8_t *>(p1));
     if (name->isEqualTo(RTL_NATIVE_FN_SCAN))
         return d->nativeScan(static_cast<RtlNativeBssList *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name->isEqualTo(RTL_NATIVE_FN_JOIN))   return d->nativeJoin(static_cast<RtlNativeJoin *>(p1));
+    if (name->isEqualTo(RTL_NATIVE_FN_LEAVE))  return d->ucDisconnect();
+    if (name->isEqualTo(RTL_NATIVE_FN_LINKED)) return d->nativeLinked() ? kIOReturnSuccess : kIOReturnNotReady;
     if (name->isEqualTo(RTL_NATIVE_FN_WORKLOOP)) {
         auto *next = static_cast<IOWorkLoop *>(p1), *old = fWorkLoop;
         if (next) next->retain();
@@ -3322,6 +3365,7 @@ IOReturn RtlWifiDriver::ucConnect(const RtlWifiConnectReq *req) {
         memcpy(oldPmk, d->fPmk, sizeof(oldPmk));
         const uint32_t epoch = ++d->fUserEpoch;
         d->fWantLink = false;
+        d->fTargetChannel = 0;
         d->stopRx();
         d->fKeysUp = false;
         d->setLinkStatus(kIONetworkLinkValid, 0); // Force macOS configd LINK DOWN -> UP for fresh DHCP

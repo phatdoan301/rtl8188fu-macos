@@ -175,6 +175,8 @@ class RtlWifiDriver : public IOEthernetController {
     RtlNativeBssList *fNativeScan = nullptr;     // set while a scan runs for the native Wi-Fi kext
     uint32_t          fScanMask = RTL_NATIVE_ALL_CHANNELS;
     bool              fNativeEnabled = false;
+    uint8_t  fTargetBssid[6];                    // macOS chooses the access point itself: join only this one
+    uint8_t  fTargetChannel = 0;                 // its channel, 0 = any access point with the right name
     void     sendH2c(const rtl8188f::H2cCommand &cmd);
     void     txBeComplete(unsigned idx, IOReturn status);
     void     txHiComplete(unsigned idx, IOReturn status);
@@ -275,6 +277,8 @@ public:
     IOReturn ucEnableNative();
     IOReturn nativeScan(RtlNativeBssList *out, uint32_t channelMask);
     IOReturn nativeMac(uint8_t *mac);
+    IOReturn nativeJoin(RtlNativeJoin *join);
+    bool     nativeLinked() const { return fKeysUp && fTargetChannel != 0; }
     IOReturn ucGetScanResults(RtlWifiScanList *out);
     IOReturn ucConnect(const RtlWifiConnectReq *req);
     IOReturn ucDisconnect();

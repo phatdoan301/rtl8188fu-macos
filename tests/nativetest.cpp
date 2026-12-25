@@ -93,5 +93,30 @@ int main() {
     assert(wcl::scanChannelMask(req.data()) == 0);
     memset(&req[0x54], 0xff, 4);
     assert(wcl::scanChannelMask(req.data()) == 0);
+
+    RtlNativeBss rates = l->bss[0];
+    const uint8_t rateIes[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 45, 1, 0, 50, 9, 0x30, 0x48, 0x60, 0x6c, 2, 2, 2, 2, 2, 50, 9, 1};
+    memcpy(rates.ies, rateIes, sizeof(rateIes)); rates.ieLen = sizeof(rateIes);      // more than fit, and a truncated one
+    std::vector<uint8_t> ext(0x1e0 + 4, 0xee);
+    wcl::fillExtendedInfo(ext.data(), rates);
+    assert(ext[4] == 15 && ext[0xc] == 1 && ext[0x10] == 1);                         // 1 Mbps, basic
+    assert(ext[8 + 12 * 11 + 4] == 54 && ext[8 + 12 * 11 + 8] == 0 && ext[0xc0] == 0xff && ext[0x1df] == 0 && ext[0x1e0] == 0xee);
+
+    std::vector<uint8_t> join(0x3dc);                                                // apple80211AssocCandidates
+    RtlNativeJoin j;
+    assert(!wcl::parseJoin(join.data(), &j));
+    join[0x14] = 8; join[0x1c] = 4; memcpy(&join[0x20], "home", 4);
+    join[0x44] = 32; join[0x48] = 6; memset(&join[0x50], 0x77, 32);
+    join[0x214] = 1; memcpy(&join[0x21c], a, 6); join[0x228] = 11; join[0x229] = 0x10;
+    assert(wcl::parseJoin(join.data(), &j) && j.encrypted && j.channel == 11 && j.ssidLen == 4);
+    assert(!memcmp(j.ssid, "home", 4) && !memcmp(j.bssid, a, 6) && j.pmk[0] == 0x77 && j.pmk[31] == 0x77);
+    join[0x48] = 10; assert(!wcl::parseJoin(join.data(), &j));                       // a password, not a key
+    join[0x48] = 6; join[0x44] = 48; assert(!wcl::parseJoin(join.data(), &j));
+    join[0x44] = 32; join[0x14] = 0; assert(!wcl::parseJoin(join.data(), &j));       // never join a WEP network as open
+    join[0x44] = 0; assert(wcl::parseJoin(join.data(), &j) && !j.encrypted);
+    join[0x18] = 1; assert(!wcl::parseJoin(join.data(), &j)); join[0x18] = 0;        // OWE
+    join[0x15] = 0x10; assert(!wcl::parseJoin(join.data(), &j));                     // WPA3 only
+    join[0x15] = 0; join[0x1c] = 33; assert(!wcl::parseJoin(join.data(), &j));
+    join[0x1c] = 4; join[0x229] = 0x50; assert(!wcl::parseJoin(join.data(), &j));    // 5 GHz
     puts("native format tests passed");
 }

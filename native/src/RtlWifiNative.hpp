@@ -1,4 +1,4 @@
-// Experimental: presents the RTL8188FU to macOS as a native Wi-Fi card. Scanning only, no joining and no data yet.
+// Experimental: presents the RTL8188FU to macOS as a native Wi-Fi card. Scans and joins; data still goes through en0.
 #pragma once
 #include "AppleWifi15.hpp"
 #include "WclFormat.hpp"
@@ -15,6 +15,7 @@ public:
 
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
     void stop(IOService *provider) override;
     void free() override;
     void joinPMtree(IOService *child) override;
@@ -45,6 +46,10 @@ public:
 
     IOReturn startScan(const void *request);
     void     abortScan();
+    IOReturn startJoin(const void *request);
+    void     abortJoin();
+    void     leaveNetwork();
+    const RtlNativeBss *joined() const { return fJoined ? &fBss : nullptr; }
     void     quiesce();                 // no scan is started or reported from here on
     bool     poweredOn() const { return fPowerOn; }
     const uint8_t *mac() const { return fMac; }
@@ -57,6 +62,16 @@ private:
     bool joinPowerTree();
     void scanWork();
     static void scanThread(thread_call_param_t owner, thread_call_param_t);
+    void linkWork();
+    void wakeLinkWork(uint32_t seconds);
+    void drain(thread_call_t call);
+    IOReturn driver(const char *function, void *p1 = nullptr) {
+        return fNub->callPlatformFunction(function, true, p1, nullptr, nullptr, nullptr);
+    }
+    static void linkThread(thread_call_param_t owner, thread_call_param_t);
+    static IOReturn takeLinkGated(OSObject *owner, void *ops, void *turn, void *, void *);
+    static IOReturn postJoinGated(OSObject *owner, void *turn, void *, void *, void *);
+    static IOReturn postLostGated(OSObject *owner, void *, void *, void *, void *);
     static IOReturn postScanGated(OSObject *owner, void *result, void *, void *, void *);
     static IOReturn postPowerGated(OSObject *owner, void *, void *, void *, void *);
 
@@ -71,6 +86,16 @@ private:
     volatile UInt32         fScanBusy;
     volatile bool           fScanAborted, fStopping, fAsleep;
     uint32_t                fScanMask;
+
+    enum : uint32_t { kLeave = 1, kJoin = 2 };
+    IOLock                 *fRadio;     // held by the thread that is using RtlWifiDriver, never while waiting for a scan slot
+    thread_call_t           fLinkCall;
+    RtlNativeJoin          *fWork;      // the attempt in progress, used under fRadio
+    // Used on the work queue only
+    RtlNativeJoin           fRequest;
+    RtlNativeBss            fBss;
+    uint32_t                fLinkOps, fTurn;       // fTurn changes when the attempt in progress no longer matters
+    volatile bool           fJoined;
     bool                    fPowerOn;
     uint8_t                 fMac[6];
     char                    fCountry[3];
@@ -106,6 +131,17 @@ public:
     IOReturn setPOWERSAVE(apple80211_powersave_data *) override { return kIOReturnSuccess; }
     IOReturn setWCL_SCAN_REQ(apple80211ScanRequest *) override;
     IOReturn setWCL_SCAN_ABORT(void *) override;
+    IOReturn setWCL_ASSOCIATE(apple80211AssocCandidates *) override;
+    IOReturn setWCL_JOIN_ABORT(void *) override;
+    IOReturn setWCL_LEAVE_NETWORK(apple80211_leave_network *) override;
+    IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *) override;
+    IOReturn setWCL_LINK_UP_DONE(void *) override { return kIOReturnSuccess; }
+    IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *) override;
+    IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) override;
+    // A join fails unless these three succeed. The chip has nothing to report or set for them.
+    IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *) override;
+    IOReturn setWCL_UPDATE_FAST_LANE(apple80211_fastlane *) override { return kIOReturnSuccess; }
+    IOReturn setWCL_WNM_OPS(apple80211_wcl_wnm_config_t *) override { return kIOReturnSuccess; }
 #include "InfraProtocolStubs.inc"
 
 private:

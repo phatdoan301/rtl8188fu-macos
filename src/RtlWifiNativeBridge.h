@@ -16,6 +16,9 @@
 // callPlatformFunction names understood by RtlWifiNativeNub
 #define RTL_NATIVE_FN_MAC  "RtlWifiNative.Mac"     // param1: uint8_t[6]
 #define RTL_NATIVE_FN_SCAN "RtlWifiNative.Scan"    // param1: RtlNativeBssList *, param2: channel mask. Blocks.
+#define RTL_NATIVE_FN_JOIN "RtlWifiNative.Join"    // param1: RtlNativeJoin *. Blocks until joined or failed.
+#define RTL_NATIVE_FN_LEAVE "RtlWifiNative.Leave"
+#define RTL_NATIVE_FN_LINKED "RtlWifiNative.Linked"   // success while the network joined last is still up
 #define RTL_NATIVE_FN_WORKLOOP "RtlWifiNative.WorkLoop"   // param1 IOWorkLoop *, or null: what the nub's getWorkLoop() returns
 
 struct RtlNativeBss {
@@ -32,6 +35,19 @@ struct RtlNativeBssList {
     uint32_t version;
     uint32_t count;
     RtlNativeBss bss[RTL_NATIVE_MAX_BSS];
+};
+
+enum RtlNativeJoinStage { kRtlJoinNoAnswer, kRtlJoinRefused, kRtlJoinNoKeys, kRtlJoinDone };
+
+struct RtlNativeJoin {
+    uint8_t  ssid[32];
+    uint8_t  ssidLen;
+    uint8_t  bssid[6];
+    uint8_t  channel;
+    uint8_t  encrypted;           // WPA2-PSK with this key, or an open network
+    uint8_t  pmk[32];
+    uint32_t stage;               // out: how far it got, RtlNativeJoinStage
+    RtlNativeBss bss;             // out: the network joined
 };
 
 // Adds one received beacon or probe response. A network heard again keeps its strongest signal and its most

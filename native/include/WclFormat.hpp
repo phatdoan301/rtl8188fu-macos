@@ -12,6 +12,12 @@ enum : uint32_t {
     kMsgPowerChanged = 0x01,
     kMsgScanResult   = 0xc9,      // BeaconMetaData followed by the information elements
     kMsgScanDone     = 0xed,      // uint32_t, 0 = success
+    kMsgSupplicant   = 0x4c,      // SupplicantEvent
+    kMsgAssocDone    = 0xd3,      // AssocEvent
+    kMsgFirstBeacon  = 0xd4,      // FirstBeaconEvent
+    kMsgConnectDone  = 0xd5,      // ConnectEvent
+    kMsgJoinAborted  = 0xd6,
+    kMsgLinkStatus   = 0xd8,      // LinkEvent
 };
 
 enum : uint32_t { kChannel20MHz = 0x02, kChannel2GHz = 0x08, kChannelActive = 0x80 };
@@ -146,6 +152,90 @@ static inline uint32_t encodeScanResult(const RtlNativeBss &b, uint8_t (&out)[kM
     m.flags = kBeaconValid | kBeaconNoiseSnrValid | kBeaconRssiOnChannel;
     memcpy(out, &m, sizeof(m));
     return static_cast<uint32_t>(sizeof(m)) + m.ieLen;
+}
+
+// ---- joining. WCL checks the length of each of these messages.
+
+struct AssocEvent {
+    uint16_t status, extended;
+    uint8_t  authenticated;       // authStatus is valid
+    uint8_t  bssid[6];
+    uint8_t  pad0b;
+    int32_t  authStatus, authReason, assocStatus, assocReason;
+};
+struct FirstBeaconEvent { uint16_t status, extended; uint8_t bssid[6]; uint8_t pad0a[2]; int32_t beaconStatus, reason; };
+struct ConnectEvent {
+    uint16_t status, extended;
+    struct { uint8_t bssid[6]; uint8_t pad06[2]; int32_t status, reason; } tried[10];
+};
+struct LinkEvent { uint8_t bssid[6]; uint8_t up, debouncing; uint32_t reason; };
+struct SupplicantEvent { uint32_t status, reason, code, transitionDisabled; uint8_t rest[0x18]; };
+static_assert(sizeof(AssocEvent) == 0x1c && offsetof(AssocEvent, authStatus) == 0xc, "apple80211_assoc_event");
+static_assert(sizeof(FirstBeaconEvent) == 0x14 && offsetof(FirstBeaconEvent, beaconStatus) == 0xc, "first_beacon_event");
+static_assert(sizeof(ConnectEvent) == 0xa4 && offsetof(ConnectEvent, tried[0].status) == 0xc, "connection_complete_event");
+static_assert(sizeof(LinkEvent) == 0xc && sizeof(SupplicantEvent) == 0x28, "link and supplicant events");
+
+enum : uint32_t { kLinkUpReason = 0xff, kLinkLost = 9 };         // 9: what Apple's driver reports when it ends a link itself
+enum : uint16_t { kStatusFailed = 1, kStatusHandshakeTimeout = 15 };
+// The values Apple's driver sends when the keys are in place, and when message 3 never came: usually a wrong password
+static inline SupplicantEvent keysDone()   { return { 0xe0820406, 0xe0822c00, 0xffff, 0, {} }; }
+static inline SupplicantEvent keysFailed() { return { 0xe0820409, 0xe0822c0f, 0x3f6, 0, {} }; }
+
+struct ExtendedBssInfo {                                   // apple80211_extended_bss_info
+    uint32_t version;
+    uint16_t rateCount, pad06;
+    struct { uint32_t version, mbps, basic; } rates[15];   // 0x008
+    uint32_t mcsVersion;                                   // 0x0bc
+    uint8_t  mcs[12];                                      // 0x0c0, one bit per MCS
+    uint8_t  other[0x1e0 - 0xcc];                          // 802.11ac, ax and be, and the elements sent: unused here
+};
+static_assert(sizeof(ExtendedBssInfo) == 0x1e0 && offsetof(ExtendedBssInfo, mcsVersion) == 0xbc, "extended_bss_info");
+
+// WCL leaves the network again if it does not get this right after the link comes up
+static inline void fillExtendedInfo(void *out, const RtlNativeBss &b) {
+    ExtendedBssInfo e;
+    memset(&e, 0, sizeof(e));
+    for (uint32_t i = 0; i + 2 <= b.ieLen && i + 2 + b.ies[i + 1] <= b.ieLen; i += 2u + b.ies[i + 1]) {
+        const uint8_t tag = b.ies[i], len = b.ies[i + 1];
+        if (tag == 45) e.mcs[0] = 0xff;                    // 802.11n: the chip has one antenna, MCS 0 to 7
+        if (tag != 1 && tag != 50) continue;
+        for (uint32_t k = 0; k < len && e.rateCount < 15; k++) {
+            const uint8_t r = b.ies[i + 2 + k];
+            e.rates[e.rateCount].mbps = (r & 0x7fu) >> 1;
+            e.rates[e.rateCount++].basic = r >> 7;
+        }
+    }
+    memcpy(out, &e, sizeof(e));
+}
+
+// apple80211AssocCandidates: WCL offers one access point per request. Accepts open networks and WPA2-PSK, which is what
+// RtlWifiDriver can join; false for anything else.
+static inline bool parseJoin(const void *request, RtlNativeJoin *j) {
+    const uint8_t *r = static_cast<const uint8_t *>(request);
+    uint32_t auth, owe, ssidLen, keyLen, keyType, count;
+    uint16_t chanspec;
+    memcpy(&auth, r + 0x14, 4);
+    memcpy(&owe, r + 0x18, 4);                                   // encrypted without a password
+    memcpy(&ssidLen, r + 0x1c, 4);
+    memcpy(&keyLen, r + 0x44, 4);                                // apple80211_key at 0x40
+    memcpy(&keyType, r + 0x48, 4);
+    memcpy(&count, r + 0x214, 4);
+    memcpy(&chanspec, r + 0x228, 2);
+    memset(j, 0, sizeof(*j));
+    if (count == 0 || ssidLen == 0 || ssidLen > sizeof(j->ssid)) return false;
+    j->channel = static_cast<uint8_t>(chanspec);
+    if ((chanspec & 0xc000) || j->channel < 1 || j->channel > 13) return false;       // 2.4 GHz only
+    if (auth == 0x8) {                                           // WPA2-PSK
+        if (keyType != 6 || keyLen != sizeof(j->pmk)) return false;                   // 6 = PMK
+        j->encrypted = 1;
+        memcpy(j->pmk, r + 0x50, sizeof(j->pmk));
+    } else if (auth != 0 || owe != 0 || keyLen != 0) {
+        return false;
+    }
+    j->ssidLen = static_cast<uint8_t>(ssidLen);
+    memcpy(j->ssid, r + 0x20, ssidLen);
+    memcpy(j->bssid, r + 0x21c, 6);
+    return true;
 }
 
 // macOS names interfaces by MAC address. RtlWifiDriver's Ethernet interface already has the adapter's own one, so with the

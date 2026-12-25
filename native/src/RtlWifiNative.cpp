@@ -127,7 +127,10 @@ bool RtlWifiNative::start(IOService *provider) {
     wcl::makeSeparateMac(fMac);
     fScan = static_cast<RtlNativeBssList *>(IOMallocZero(sizeof(RtlNativeBssList)));
     fScanCall = thread_call_allocate(&RtlWifiNative::scanThread, this);
-    if (!fScan || !fScanCall || !createWorkQueue() || !createLogging()) {
+    fWork = static_cast<RtlNativeJoin *>(IOMallocZero(sizeof(RtlNativeJoin)));
+    fLinkCall = thread_call_allocate(&RtlWifiNative::linkThread, this);
+    fRadio = IOLockAlloc();
+    if (!fScan || !fScanCall || !fWork || !fLinkCall || !fRadio || !createWorkQueue() || !createLogging()) {
         LOG("cannot set up logging");
         return false;
     }
@@ -190,9 +193,22 @@ void RtlWifiNative::quiesce() {
     fScanAborted = true;
 }
 
+// Early, because stop() runs with the work queue's gate closed: a thread must not be about to wait for it by then
+bool RtlWifiNative::willTerminate(IOService *provider, IOOptionBits options) {
+    quiesce();
+    return super::willTerminate(provider, options);
+}
+
+// Twice: a thread that is running may have scheduled itself once more
+void RtlWifiNative::drain(thread_call_t call) {
+    for (int i = 0; call && i < 2; i++)
+        if (thread_call_cancel_wait(call)) release();            // it will not run: drop its reference
+}
+
 void RtlWifiNative::stop(IOService *provider) {
     quiesce();
-    if (fScanCall && thread_call_cancel_wait(fScanCall)) release();   // it will not run: drop its reference
+    drain(fScanCall);
+    drain(fLinkCall);
     super::stop(provider);
     shareWorkQueue(false);
 }
@@ -203,6 +219,15 @@ void RtlWifiNative::free() {
         thread_call_free(fScanCall);
         fScanCall = nullptr;
     }
+    if (fLinkCall) {
+        thread_call_cancel_wait(fLinkCall);
+        thread_call_free(fLinkCall);
+        fLinkCall = nullptr;
+    }
+    if (fRadio) IOLockFree(fRadio);
+    fRadio = nullptr;
+    if (fWork) IOFree(fWork, sizeof(*fWork));
+    fWork = nullptr;
     if (fScan) IOFree(fScan, sizeof(*fScan));
     fScan = nullptr;
     releaseRef(fIface);
@@ -230,7 +255,7 @@ static IOReturn versionString(apple80211_version_data *data, const char *text) {
 }
 
 IOReturn RtlWifiNative::getDRIVER_VERSION(IO80211SkywalkInterface *, apple80211_version_data *data) {
-    return versionString(data, "RtlWifiNative 0.1");
+    return versionString(data, "RtlWifiNative 0.2");
 }
 
 IOReturn RtlWifiNative::getHARDWARE_VERSION(IO80211SkywalkInterface *, apple80211_version_data *data) {
@@ -286,6 +311,7 @@ IOReturn RtlWifiNative::setCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_co
 IOReturn RtlWifiNative::postPowerGated(OSObject *owner, void *, void *, void *, void *) {
     auto *me = static_cast<RtlWifiNative *>(owner);
     if (me->fStopping) return kIOReturnAborted;
+    if (!me->fPowerOn && me->fJoined) me->leaveNetwork();
     me->postMessage(me->fIface, wcl::kMsgPowerChanged, nullptr, 0, true);
     return kIOReturnSuccess;
 }
@@ -318,8 +344,10 @@ void RtlWifiNative::scanWork() {
     // One channel at a time: an abort takes effect quickly and the USB driver can move data in between
     for (uint32_t ch = 1; ch <= 13 && !fScanAborted && !fStopping; ch++) {
         if (!(fScanMask & (1u << ch))) continue;
+        IOLockLock(fRadio);
         result = fNub->callPlatformFunction(RTL_NATIVE_FN_SCAN, true, fScan,
                                             reinterpret_cast<void *>(static_cast<uintptr_t>(1u << ch)), nullptr, nullptr);
+        IOLockUnlock(fRadio);
         if (result != kIOReturnSuccess) break;
         if (!fStopping) fWorkQueue->runAction(&RtlWifiNative::postScanGated, this, nullptr, nullptr, nullptr, nullptr);
     }
@@ -344,6 +372,136 @@ IOReturn RtlWifiNative::postScanGated(OSObject *owner, void *result, void *, voi
         if (n) me->postMessage(me->fIface, wcl::kMsgScanResult, *message, n, true);
     }
     IOFree(message, wcl::kMaxScanResult);
+    return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------- joining
+
+// These three are called on the work queue. Joining takes seconds, so linkWork() does it on its own thread.
+IOReturn RtlWifiNative::startJoin(const void *request) {
+    if (!request) return kIOReturnBadArgument;
+    if (!fPowerOn || fStopping || fAsleep) return kIOReturnNotReady;
+    if (!wcl::parseJoin(request, &fRequest)) {
+        LOG("cannot join: only open and WPA2 personal networks on 2.4 GHz work (security 0x%x, key type %u, length %u)",
+            get32(request, 0x14), get32(request, 0x48), get32(request, 0x44));
+        return kIOReturnUnsupported;
+    }
+    fScanAborted = true;
+    fTurn++;
+    fLinkOps |= kJoin;
+    wakeLinkWork(0);
+    return kIOReturnSuccess;
+}
+
+void RtlWifiNative::abortJoin() {
+    fTurn++;
+    fLinkOps = kLeave;
+    wakeLinkWork(0);
+    postMessage(fIface, wcl::kMsgJoinAborted, nullptr, 0, true);
+}
+
+void RtlWifiNative::leaveNetwork() {
+    fTurn++;
+    fLinkOps = kLeave;
+    wakeLinkWork(0);
+    postLostGated(this, nullptr, nullptr, nullptr, nullptr);
+}
+
+void RtlWifiNative::wakeLinkWork(uint32_t seconds) {
+    if (fStopping) return;
+    uint64_t when;
+    clock_interval_to_deadline(seconds, kSecondScale, &when);
+    retain();
+    if (thread_call_enter_delayed(fLinkCall, when)) release();   // was pending already: that one keeps its reference
+}
+
+void RtlWifiNative::linkThread(thread_call_param_t owner, thread_call_param_t) {
+    auto *me = static_cast<RtlWifiNative *>(owner);
+    IOLockLock(me->fRadio);
+    me->linkWork();
+    IOLockUnlock(me->fRadio);
+    if (me->fJoined) me->wakeLinkWork(1);                        // look after the link
+    me->release();
+}
+
+void RtlWifiNative::linkWork() {
+    uint32_t ops = 0, turn = 0;
+    if (fStopping) return;
+    fWorkQueue->runAction(&RtlWifiNative::takeLinkGated, this, &ops, &turn, nullptr, nullptr);
+    if (ops & kLeave) driver(RTL_NATIVE_FN_LEAVE);
+    if (ops & kJoin) {
+        const IOReturn r = driver(RTL_NATIVE_FN_JOIN, fWork);
+        bzero(fWork->pmk, sizeof(fWork->pmk));
+        LOG("join: 0x%x, stage %u", r, fWork->stage);
+        const bool wanted = !fStopping &&
+            fWorkQueue->runAction(&RtlWifiNative::postJoinGated, this, &turn, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        if (!wanted && r == kIOReturnSuccess) driver(RTL_NATIVE_FN_LEAVE);
+    } else if (fJoined && driver(RTL_NATIVE_FN_LINKED) != kIOReturnSuccess && !fStopping) {
+        fWorkQueue->runAction(&RtlWifiNative::postLostGated, this, nullptr, nullptr, nullptr, nullptr);
+    }
+}
+
+IOReturn RtlWifiNative::takeLinkGated(OSObject *owner, void *ops, void *turn, void *, void *) {
+    auto *me = static_cast<RtlWifiNative *>(owner);
+    *static_cast<uint32_t *>(ops) = me->fLinkOps;
+    *static_cast<uint32_t *>(turn) = me->fTurn;
+    if (me->fLinkOps & kJoin) {
+        *me->fWork = me->fRequest;
+        bzero(me->fRequest.pmk, sizeof(me->fRequest.pmk));
+    }
+    me->fLinkOps = 0;
+    return kIOReturnSuccess;
+}
+
+// Tells macOS how the attempt ended. The order matters: WCL panics if the join completes before it has seen the link
+// come up and read the network with getWCL_BSS_INFO.
+IOReturn RtlWifiNative::postJoinGated(OSObject *owner, void *turn, void *, void *, void *) {
+    auto *me = static_cast<RtlWifiNative *>(owner);
+    if (me->fStopping || *static_cast<uint32_t *>(turn) != me->fTurn) return kIOReturnAborted;
+    const RtlNativeJoin &j = *me->fWork;
+    wcl::ConnectEvent done = {};
+    memcpy(done.tried[0].bssid, j.bssid, 6);
+    if (j.stage != kRtlJoinDone) {
+        if (j.stage == kRtlJoinNoKeys) {
+            wcl::SupplicantEvent keys = wcl::keysFailed();
+            me->postMessage(me->fIface, wcl::kMsgSupplicant, &keys, sizeof(keys), true);
+        }
+        done.status = j.stage == kRtlJoinNoKeys ? wcl::kStatusHandshakeTimeout : wcl::kStatusFailed;
+        done.tried[0].status = done.status;
+        me->postMessage(me->fIface, wcl::kMsgConnectDone, &done, sizeof(done), true);
+        return kIOReturnSuccess;
+    }
+    me->fBss = j.bss;
+    me->fJoined = true;
+    wcl::AssocEvent assoc = {};
+    assoc.authenticated = 1;
+    memcpy(assoc.bssid, j.bssid, 6);
+    me->postMessage(me->fIface, wcl::kMsgAssocDone, &assoc, sizeof(assoc), true);
+    wcl::FirstBeaconEvent beacon = {};
+    memcpy(beacon.bssid, j.bssid, 6);
+    me->postMessage(me->fIface, wcl::kMsgFirstBeacon, &beacon, sizeof(beacon), true);
+    wcl::LinkEvent link = {};
+    memcpy(link.bssid, j.bssid, 6);
+    link.up = 1;
+    link.reason = wcl::kLinkUpReason;
+    me->postMessage(me->fIface, wcl::kMsgLinkStatus, &link, sizeof(link), true);
+    if (j.encrypted) {
+        wcl::SupplicantEvent keys = wcl::keysDone();
+        me->postMessage(me->fIface, wcl::kMsgSupplicant, &keys, sizeof(keys), true);
+    }
+    me->postMessage(me->fIface, wcl::kMsgConnectDone, &done, sizeof(done), true);
+    return kIOReturnSuccess;
+}
+
+// fJoined goes first: WCL panics on a lost link if getWCL_BSS_INFO still names a network.
+IOReturn RtlWifiNative::postLostGated(OSObject *owner, void *, void *, void *, void *) {
+    auto *me = static_cast<RtlWifiNative *>(owner);
+    if (me->fStopping || !me->fJoined) return kIOReturnAborted;
+    me->fJoined = false;
+    LOG("the link is down");
+    wcl::LinkEvent link = {};
+    link.reason = wcl::kLinkLost;
+    me->postMessage(me->fIface, wcl::kMsgLinkStatus, &link, sizeof(link), true);
     return kIOReturnSuccess;
 }
 
@@ -492,7 +650,7 @@ IOReturn RtlWifiNativeInterface::getCHANNELS_INFO(apple80211_channels_info *data
 IOReturn RtlWifiNativeInterface::getOP_MODE(apple80211_opmode_data *data) {
     if (!data) return kIOReturnBadArgument;
     put32(data, 0, 1);
-    put32(data, 4, 0);                                           // not associated
+    put32(data, 4, fOwner->joined() ? 1 : 0);                    // 1 = station
     return kIOReturnSuccess;
 }
 
@@ -521,5 +679,52 @@ IOReturn RtlWifiNativeInterface::setWCL_SCAN_REQ(apple80211ScanRequest *request)
 
 IOReturn RtlWifiNativeInterface::setWCL_SCAN_ABORT(void *) {
     fOwner->abortScan();
+    return kIOReturnSuccess;
+}
+
+IOReturn RtlWifiNativeInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request) { return fOwner->startJoin(request); }
+
+IOReturn RtlWifiNativeInterface::setWCL_JOIN_ABORT(void *) {
+    fOwner->abortJoin();
+    return kIOReturnSuccess;
+}
+
+IOReturn RtlWifiNativeInterface::setWCL_LEAVE_NETWORK(apple80211_leave_network *) {
+    fOwner->leaveNetwork();
+    return kIOReturnSuccess;
+}
+
+// The network in use, as a scan result. The caller's buffer is 0x840 bytes.
+IOReturn RtlWifiNativeInterface::getWCL_BSS_INFO(apple80211_beacon_msg *data) {
+    const RtlNativeBss *bss = fOwner->joined();
+    if (!data || !bss) return kIOReturnNotReady;
+    return wcl::encodeScanResult(*bss, *reinterpret_cast<uint8_t (*)[wcl::kMaxScanResult]>(data)) ? kIOReturnSuccess : kIOReturnError;
+}
+
+IOReturn RtlWifiNativeInterface::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data) {
+    const RtlNativeBss *bss = fOwner->joined();
+    if (!data || !bss) return kIOReturnNotReady;
+    wcl::fillExtendedInfo(data, *bss);
+    return kIOReturnSuccess;
+}
+
+IOReturn RtlWifiNativeInterface::getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *data) {
+    if (!data) return kIOReturnBadArgument;
+    put32(data, 0, 0);                                           // 4 bytes: no AWDL peer, no real-time traffic
+    return kIOReturnSuccess;
+}
+
+// address (6 bytes), up, set the link, set the access point, padding, reason
+IOReturn RtlWifiNativeInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *data) {
+    if (!data) return kIOReturnBadArgument;
+    uint8_t *p = reinterpret_cast<uint8_t *>(data);
+    LOG("link state: up %u, link %u, access point %u, reason %u", p[6], p[7], p[8], get32(p, 0xc));
+    if (!p[6]) {
+        setCurrentApAddress(nullptr);
+        setLinkState(static_cast<IO80211LinkState>(1), get32(p, 0xc), false, 0);
+        return kIOReturnSuccess;
+    }
+    if (p[8]) setCurrentApAddress(reinterpret_cast<ether_addr *>(p));
+    if (p[7]) setLinkState(static_cast<IO80211LinkState>(2), 0, false, 0);
     return kIOReturnSuccess;
 }
