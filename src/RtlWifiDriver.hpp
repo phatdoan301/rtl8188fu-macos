@@ -208,6 +208,8 @@ class RtlWifiDriver : public IOEthernetController {
     void     recoverUsb();
     void     startRx();
     void     stopRx();
+    void     waitForRx();
+    void     tellApAsleep(bool asleep);
     void     submitRx(unsigned idx);
     void     rxComplete(unsigned idx, IOReturn status, uint32_t bytes);
     void     handleRx(const uint8_t *buf, uint32_t len);
