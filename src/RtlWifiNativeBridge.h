@@ -19,7 +19,7 @@
 // The number goes up with every change of RtlNativeJoin, so that kexts of different builds refuse each other
 #define RTL_NATIVE_FN_JOIN "RtlWifiNative.Join2"   // param1: RtlNativeJoin *. Blocks until joined or failed.
 #define RTL_NATIVE_FN_LEAVE "RtlWifiNative.Leave"
-#define RTL_NATIVE_FN_LINKED "RtlWifiNative.Linked"   // success while the network joined last is still up
+#define RTL_NATIVE_FN_LINKED "RtlWifiNative.Linked"   // success while the network joined last is still up. param1: RtlNativeLink * or null
 // param1: RtlNativeData::Wake, param2: its first argument, param3: RtlNativeData ** (out). The number goes up with the struct.
 #define RTL_NATIVE_FN_ATTACH "RtlWifiNative.Attach1"
 #define RTL_NATIVE_FN_DETACH "RtlWifiNative.Detach"   // afterwards the driver does not call Wake any more
@@ -42,6 +42,12 @@ struct RtlNativeBssList {
 };
 
 enum RtlNativeJoinStage { kRtlJoinNoAnswer, kRtlJoinRefused, kRtlJoinNoKeys, kRtlJoinDone };
+
+struct RtlNativeLink {
+    int32_t  rssiDbm;
+    uint32_t mbps;                // 0 = not known yet
+    int32_t  mcs;                 // -1 = not an 802.11n rate
+};
 
 struct RtlNativeJoin {
     uint8_t  ssid[32];

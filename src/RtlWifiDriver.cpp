@@ -3471,7 +3471,7 @@ IOReturn RtlWifiNativeNub::callPlatformFunction(const OSSymbol *name, bool wait,
         return d->nativeAttach(reinterpret_cast<RtlNativeData::Wake>(p1), p2, static_cast<RtlNativeData **>(p3));
     if (name->isEqualTo(RTL_NATIVE_FN_DETACH)) return d->nativeDetach();
     if (name->isEqualTo(RTL_NATIVE_FN_LEAVE))  return d->ucDisconnect();
-    if (name->isEqualTo(RTL_NATIVE_FN_LINKED)) return d->nativeLinked() ? kIOReturnSuccess : kIOReturnNotReady;
+    if (name->isEqualTo(RTL_NATIVE_FN_LINKED)) return d->nativeLinked(static_cast<RtlNativeLink *>(p1)) ? kIOReturnSuccess : kIOReturnNotReady;
     if (name->isEqualTo(RTL_NATIVE_FN_WORKLOOP)) {
         auto *next = static_cast<IOWorkLoop *>(p1), *old = fWorkLoop;
         if (next) next->retain();

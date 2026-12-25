@@ -91,6 +91,13 @@ static inline void fillCurrentChannel(void *out, uint8_t channel) {
     memcpy(static_cast<uint8_t *>(out) + 4, &c, sizeof(c));
 }
 
+// apple80211_rssi_data, 0x34 bytes: per antenna from 0xc, combined at 0x1c
+static inline void fillRssi(void *out, int32_t dbm) {
+    uint32_t d[13] = { 1, 1 };
+    d[3] = d[7] = static_cast<uint32_t>(dbm);
+    memcpy(out, d, sizeof(d));
+}
+
 static inline void fillChannelsInfo(void *out, const char country[2]) {
     ChannelsInfo *c = static_cast<ChannelsInfo *>(out);
     memset(c, 0, sizeof(*c));

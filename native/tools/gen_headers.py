@@ -144,7 +144,7 @@ def main():
 
 
 # Implemented by hand in native/src/RtlWifiNative.cpp; every other request of the protocol answers "unsupported"
-IMPLEMENTED = {'setMacAddress', 'getCHANNEL', 'getSUPPORTED_CHANNELS', 'getHW_SUPPORTED_CHANNELS', 'getCHANNELS_INFO', 'getOP_MODE',
+IMPLEMENTED = {'setMacAddress', 'getCHANNEL', 'getRSSI', 'getRATE', 'getMCS', 'getSUPPORTED_CHANNELS', 'getHW_SUPPORTED_CHANNELS', 'getCHANNELS_INFO', 'getOP_MODE',
                'getHW_ADDR', 'getNSS', 'getPOWERSAVE', 'setPOWERSAVE', 'setWCL_SCAN_REQ', 'setWCL_SCAN_ABORT',
                'setWCL_ASSOCIATE', 'setWCL_JOIN_ABORT', 'setWCL_LEAVE_NETWORK', 'setWCL_LINK_STATE_UPDATE',
                'setWCL_LINK_UP_DONE', 'getWCL_BSS_INFO', 'getWCL_EXTENDED_BSS_INFO', 'getWCL_LOW_LATENCY_INFO',

@@ -439,7 +439,7 @@ void RtlWifiNative::linkWork() {
         const bool wanted = !fStopping &&
             fWorkQueue->runAction(&RtlWifiNative::postJoinGated, this, &turn, nullptr, nullptr, nullptr) == kIOReturnSuccess;
         if (!wanted && r == kIOReturnSuccess) driver(RTL_NATIVE_FN_LEAVE);
-    } else if (fJoined && driver(RTL_NATIVE_FN_LINKED) != kIOReturnSuccess && !fStopping) {
+    } else if (fJoined && driver(RTL_NATIVE_FN_LINKED, &fLink) != kIOReturnSuccess && !fStopping) {
         fWorkQueue->runAction(&RtlWifiNative::postLostGated, this, nullptr, nullptr, nullptr, nullptr);
     }
 }
@@ -475,6 +475,7 @@ IOReturn RtlWifiNative::postJoinGated(OSObject *owner, void *turn, void *, void 
         return kIOReturnSuccess;
     }
     me->fBss = j.bss;
+    me->fLink = { j.bss.rssiDbm, 0, -1 };
     me->fJoined = true;
     wcl::AssocEvent assoc = {};
     assoc.authenticated = 1;
@@ -761,6 +762,35 @@ IOReturn RtlWifiNativeInterface::getCHANNEL(apple80211_channel_data *data) {
     const RtlNativeBss *bss = fOwner->joined();
     if (!data || !bss) return kIOReturnNotReady;
     wcl::fillCurrentChannel(data, bss->channel);
+    return kIOReturnSuccess;
+}
+
+static const IOReturn kNotAssociated = static_cast<IOReturn>(0xe0822403);   // what Apple's driver answers
+
+IOReturn RtlWifiNativeInterface::getRSSI(apple80211_rssi_data *data) {
+    if (!data) return kIOReturnBadArgument;
+    if (!fOwner->joined()) return kNotAssociated;
+    wcl::fillRssi(data, fOwner->link().rssiDbm);
+    return kIOReturnSuccess;
+}
+
+// In Mbps
+IOReturn RtlWifiNativeInterface::getRATE(apple80211_rate_data *data) {
+    if (!data) return kIOReturnBadArgument;
+    if (!fOwner->joined()) return kNotAssociated;
+    put32(data, 0, 1);
+    put32(data, 4, 1);
+    put32(data, 8, fOwner->link().mbps);
+    return kIOReturnSuccess;
+}
+
+IOReturn RtlWifiNativeInterface::getMCS(apple80211_mcs_data *data) {
+    if (!data) return kIOReturnBadArgument;
+    if (!fOwner->joined()) return kNotAssociated;
+    const int32_t mcs = fOwner->link().mcs;
+    if (mcs < 0) return kIOReturnUnsupported;
+    put32(data, 0, 1);
+    put32(data, 4, static_cast<uint32_t>(mcs));
     return kIOReturnSuccess;
 }
 

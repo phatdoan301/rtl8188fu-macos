@@ -50,6 +50,7 @@ public:
     IOReturn startJoin(const void *request);
     void     abortJoin();
     void     leaveNetwork();
+    const RtlNativeLink &link() const { return fLink; }
     const RtlNativeBss *joined() const { return fJoined ? &fBss : nullptr; }
     void     quiesce();                 // no scan is started or reported from here on
     bool     poweredOn() const { return fPowerOn; }
@@ -102,6 +103,7 @@ private:
     RtlNativeBss            fBss;
     uint32_t                fLinkOps, fTurn;       // fTurn changes when the attempt in progress no longer matters
     volatile bool           fJoined;
+    RtlNativeLink           fLink;                 // read every second by linkWork(); each number is valid by itself
     bool                    fPowerOn;
     uint8_t                 fMac[6], fStationMac[6];   // the card's own, and the one macOS wants used on the next network
     char                    fCountry[3];
@@ -133,6 +135,9 @@ public:
     IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
     IOReturn getCHANNELS_INFO(apple80211_channels_info *) override;
     IOReturn getCHANNEL(apple80211_channel_data *) override;
+    IOReturn getRSSI(apple80211_rssi_data *) override;
+    IOReturn getRATE(apple80211_rate_data *) override;
+    IOReturn getMCS(apple80211_mcs_data *) override;
     IOReturn getOP_MODE(apple80211_opmode_data *) override;
     IOReturn getHW_ADDR(apple80211_hw_mac_address *) override;
     IOReturn getNSS(apple80211_nss_data *) override;

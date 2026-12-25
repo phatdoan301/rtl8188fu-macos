@@ -121,5 +121,8 @@ int main() {
     uint32_t now[5] = {9, 9, 9, 9, 9};                                               // apple80211_channel_data
     wcl::fillCurrentChannel(now, 11);
     assert(now[0] == 1 && now[1] == 1 && now[2] == 11 && now[3] == 0x8a && now[4] == 9);
+    uint32_t sig[14]; memset(sig, 0xee, sizeof(sig));                             // apple80211_rssi_data
+    wcl::fillRssi(sig, -41);
+    assert(sig[1] == 1 && (int32_t)sig[3] == -41 && sig[4] == 0 && (int32_t)sig[7] == -41 && sig[12] == 0 && sig[13] == 0xeeeeeeee);
     puts("native format tests passed");
 }

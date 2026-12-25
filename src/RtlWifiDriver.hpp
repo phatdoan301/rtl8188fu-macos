@@ -299,7 +299,11 @@ public:
     IOReturn nativeJoin(RtlNativeJoin *join);
     IOReturn nativeAttach(RtlNativeData::Wake wake, void *host, RtlNativeData **data);
     IOReturn nativeDetach();
-    bool     nativeLinked() const { return fKeysUp && forNative(); }
+    bool     nativeLinked(RtlNativeLink *link) const {
+        const rtl8188f::LinkRate rate = linkRate();
+        if (link) *link = {fLastRssiDbm, rate.mbps(), rate.mcs()};
+        return fKeysUp && forNative();
+    }
     IOReturn ucGetScanResults(RtlWifiScanList *out);
     IOReturn ucConnect(const RtlWifiConnectReq *req);
     IOReturn ucDisconnect();
