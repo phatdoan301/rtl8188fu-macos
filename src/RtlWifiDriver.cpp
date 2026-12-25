@@ -3314,6 +3314,7 @@ IOReturn RtlWifiDriver::ucStartScan() {
         if (wasRunning && d->fKeysUp) d->startRx();
         d->tellApAsleep(false);
         d->pumpTx();
+        d->drainAir();
         return kIOReturnSuccess;
     };
     return getCommandGate() ? getCommandGate()->runAction(fn) : fn(this, nullptr, nullptr, nullptr, nullptr);

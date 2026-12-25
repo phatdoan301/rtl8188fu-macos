@@ -83,6 +83,14 @@ static inline void fillSupportedChannels(void *out) {
     }
 }
 
+// apple80211_channel_data, 16 bytes
+static inline void fillCurrentChannel(void *out, uint8_t channel) {
+    const Channel c = { 1, channel, kChannel20MHz | kChannel2GHz | kChannelActive };
+    const uint32_t version = 1;
+    memcpy(out, &version, 4);
+    memcpy(static_cast<uint8_t *>(out) + 4, &c, sizeof(c));
+}
+
 static inline void fillChannelsInfo(void *out, const char country[2]) {
     ChannelsInfo *c = static_cast<ChannelsInfo *>(out);
     memset(c, 0, sizeof(*c));

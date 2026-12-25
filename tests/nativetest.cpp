@@ -118,5 +118,8 @@ int main() {
     join[0x15] = 0x10; assert(!wcl::parseJoin(join.data(), &j));                     // WPA3 only
     join[0x15] = 0; join[0x1c] = 33; assert(!wcl::parseJoin(join.data(), &j));
     join[0x1c] = 4; join[0x229] = 0x50; assert(!wcl::parseJoin(join.data(), &j));    // 5 GHz
+    uint32_t now[5] = {9, 9, 9, 9, 9};                                               // apple80211_channel_data
+    wcl::fillCurrentChannel(now, 11);
+    assert(now[0] == 1 && now[1] == 1 && now[2] == 11 && now[3] == 0x8a && now[4] == 9);
     puts("native format tests passed");
 }

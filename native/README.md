@@ -19,6 +19,8 @@ derives the key, RtlWifiDriver joins with it, and up to 0.2.1 the data went thro
 address: enX only gave itself a 169.254 address. From 0.3.0 on data moves through enX:
 the chip uses enX's address, and en0 stays down while enX is on a network. en0 has to be enabled all the same, because it keeps the
 receiver running. Tried on 2026-12-25: about 33 Mbps down and 21 Mbps up.
+0.3.1 tells macOS the channel. Without it macOS saved neither the network nor its password. On a network, a scan returns to its channel after
+every other one, so that data keeps moving.
 
 - It uses Apple's private classes (IO80211Family, IOSkywalkFamily, corecapture). Their layout changes between
   macOS builds, so the kext is generated for the running build and refuses to start on any other.

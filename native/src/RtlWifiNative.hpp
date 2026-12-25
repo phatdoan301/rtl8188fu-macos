@@ -132,6 +132,7 @@ public:
     IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
     IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
     IOReturn getCHANNELS_INFO(apple80211_channels_info *) override;
+    IOReturn getCHANNEL(apple80211_channel_data *) override;
     IOReturn getOP_MODE(apple80211_opmode_data *) override;
     IOReturn getHW_ADDR(apple80211_hw_mac_address *) override;
     IOReturn getNSS(apple80211_nss_data *) override;

@@ -349,6 +349,7 @@ void RtlWifiNative::scanWork() {
         result = fNub->callPlatformFunction(RTL_NATIVE_FN_SCAN, true, fScan,
                                             reinterpret_cast<void *>(static_cast<uintptr_t>(1u << ch)), nullptr, nullptr);
         IOLockUnlock(fRadio);
+        if (fJoined && !fScanAborted && !fStopping) IOSleep(200);  // back on our channel: let the data through
         if (result != kIOReturnSuccess) break;
         if (!fStopping) fWorkQueue->runAction(&RtlWifiNative::postScanGated, this, nullptr, nullptr, nullptr, nullptr);
     }
@@ -752,6 +753,14 @@ IOReturn RtlWifiNativeInterface::getHW_SUPPORTED_CHANNELS(apple80211_sup_channel
 IOReturn RtlWifiNativeInterface::getCHANNELS_INFO(apple80211_channels_info *data) {
     if (!data) return kIOReturnBadArgument;
     wcl::fillChannelsInfo(data, fOwner->country());
+    return kIOReturnSuccess;
+}
+
+// Without an answer macOS says it has joined, but silently saves neither the network nor its password
+IOReturn RtlWifiNativeInterface::getCHANNEL(apple80211_channel_data *data) {
+    const RtlNativeBss *bss = fOwner->joined();
+    if (!data || !bss) return kIOReturnNotReady;
+    wcl::fillCurrentChannel(data, bss->channel);
     return kIOReturnSuccess;
 }
 
