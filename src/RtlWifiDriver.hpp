@@ -79,7 +79,8 @@ class RtlWifiDriver : public IOEthernetController {
     IOReturn txData(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag);
     IOReturn txDataSec(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag, uint32_t secType, bool bmc, int32_t swSeq = -1);
     void     runDhcpTest(uint8_t channel);
-    uint8_t  fRxLoops;
+    uint16_t fRxWaitMs;          // how long rxProbe() listens
+    void     sendDeauth();
     bool     fStopOnOffer, fHaveOffer, fOfferProt, fOfferBcast;
     uint8_t  fOfferIp[4], fOfferSrv[4];
     uint32_t fMsg3Retx;
