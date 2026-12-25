@@ -511,6 +511,27 @@ static inline RaConfig buildRaConfig(const uint8_t *ies, uint16_t ieLen) {
     return RaConfig{6, 0xFF5u, false}; // no rate elements seen: plain 802.11b/g
 }
 
+// How low the firmware may take the rate, by the signal in dB above -100 dBm (rtl8xxxu_refresh_rate_mask). With every rate
+// allowed, a few lost frames took it down to 1 or 6 Mbps next to the AP, and it could stay there.
+enum class SignalLevel : uint8_t { kWeak, kMedium, kStrong };
+
+static inline SignalLevel nextSignalLevel(SignalLevel now, uint8_t aboveFloor) {
+    const uint8_t strong = now == SignalLevel::kStrong ? 50 : 55, medium = now == SignalLevel::kWeak ? 25 : 20;  // hysteresis
+    if (aboveFloor > strong) return SignalLevel::kStrong;
+    return aboveFloor > medium ? SignalLevel::kMedium : SignalLevel::kWeak;
+}
+
+static inline RaConfig limitRates(RaConfig ra, SignalLevel level) {
+    uint32_t keep = 0xFFFFFFFFu;
+    if (level != SignalLevel::kWeak) {
+        const bool strong = level == SignalLevel::kStrong;
+        if (ra.raid == 3)                      keep = strong ? 0x000F0000u : 0x000FF000u;   // MCS 4-7, MCS 0-7
+        else if (ra.raid == 6 || ra.raid == 7) keep = strong ? 0x00000F00u : 0x00000FF0u;   // 24-54, 6-54 Mbps
+    }
+    if (ra.mask & keep) ra.mask &= keep;                         // an AP without any of these keeps what it has
+    return ra;
+}
+
 // Rates at which the chip may answer with ACK and Block Ack (rtl8xxxu_set_basic_rates): the AP's basic
 // rates plus 1, 6, 12 and 24 Mbps. Faster answers would not be reliable, and the AP then repeats the data.
 struct ResponseRates { uint32_t mask; uint8_t rtsRateSel; };

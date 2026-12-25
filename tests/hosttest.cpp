@@ -181,6 +181,23 @@ int main() {
     assert(h2c.cmd == 0x00830040u && h2c.ext == 0x000FF005u && h2c.hasExt);
     assert(!rtl8188f::buildH2cMediaStatus(true, 0).hasExt);
 
+    // 11b. The signal decides how low the rate may go, with 5 dB between going up and coming back
+    {
+        using rtl8188f::SignalLevel;
+        const auto next = rtl8188f::nextSignalLevel;
+        assert(next(SignalLevel::kWeak, 25) == SignalLevel::kWeak && next(SignalLevel::kWeak, 26) == SignalLevel::kMedium);
+        assert(next(SignalLevel::kMedium, 21) == SignalLevel::kMedium && next(SignalLevel::kMedium, 20) == SignalLevel::kWeak);
+        assert(next(SignalLevel::kMedium, 55) == SignalLevel::kMedium && next(SignalLevel::kMedium, 56) == SignalLevel::kStrong);
+        assert(next(SignalLevel::kStrong, 51) == SignalLevel::kStrong && next(SignalLevel::kStrong, 50) == SignalLevel::kMedium);
+        assert(next(SignalLevel::kWeak, 64) == SignalLevel::kStrong && next(SignalLevel::kStrong, 5) == SignalLevel::kWeak);
+        assert(rtl8188f::limitRates(raN, SignalLevel::kStrong).mask == 0xF0000u && rtl8188f::limitRates(raN, SignalLevel::kMedium).mask == 0xFF000u);
+        assert(rtl8188f::limitRates(raN, SignalLevel::kWeak).mask == raN.mask && rtl8188f::limitRates(raN, SignalLevel::kStrong).raid == 3);
+        assert(rtl8188f::limitRates(raG, SignalLevel::kStrong).mask == 0xF00u && rtl8188f::limitRates(raG, SignalLevel::kMedium).mask == 0xFF0u);
+        assert(rtl8188f::limitRates(raBOnly, SignalLevel::kStrong).mask == 0xFu);
+        const rtl8188f::RaConfig low{3, 0x0000F005u, false};                            // offers MCS 0-3 only
+        assert(rtl8188f::limitRates(low, SignalLevel::kStrong).mask == low.mask);       // never left without a rate
+    }
+
     // 12. Reconnect backoff: never gives up, spaced 2, 4, 8, 15, 15 ticks
     rtl8188f::RtlReconnectBackoff bo;
     const int waits[] = {2, 4, 8, 15, 15};

@@ -1930,12 +1930,23 @@ void RtlWifiDriver::writeAtc(bool on) {
     if (fRegErrors == errors) fAtcOn = on;
 }
 
+void RtlWifiDriver::sendRateMask() {
+    const rtl8188f::RaConfig ra = rtl8188f::limitRates(rtl8188f::buildRaConfig(fApIes, fApIeLen), fSignalLevel);
+    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, ra));
+    setProperty("tx-rate-mask", (uint64_t)ra.mask, 32);
+}
+
 // Every 2 s while connected: report the signal to the firmware's rate control and follow the AP's frequency
 void RtlWifiDriver::trackLink() {
     if (fSignal.valid()) {
         fLastRssiDbm = fSignal.dbm();
         sendH2c(rtl8188f::buildH2cRssi(0, fSignal.aboveFloor()));
         setProperty("rssi-dbm", (uint64_t)(int64_t)fLastRssiDbm, 32);
+        const rtl8188f::SignalLevel level = rtl8188f::nextSignalLevel(fSignalLevel, fSignal.aboveFloor());
+        if (level != fSignalLevel) {
+            fSignalLevel = level;
+            sendRateMask();
+        }
     }
     setProperty("tx-rate-mbps", (uint64_t)fTxRate.mbps(), 32);
     setProperty("tx-rate-reports", (uint64_t)fTxRateReports, 32);
@@ -2271,7 +2282,8 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     // Before the handshake: after a disconnect the firmware holds data frames back until it is told about the new
     // link, and our answers to the AP's key messages are data frames. The rates are limited to those of this AP.
     sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
-    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
+    fSignalLevel = rtl8188f::SignalLevel::kWeak;       // every rate until trackLink() knows the signal
+    sendRateMask();
 
     if (fIsEncrypted) {
         if (!fHaveMsg1) {
