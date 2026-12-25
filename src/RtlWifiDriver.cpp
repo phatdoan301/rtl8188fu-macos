@@ -1835,9 +1835,6 @@ void RtlWifiDriver::installKeys(uint8_t gtkCipher, uint8_t gtkId, const uint8_t 
     setProperty("keys-installed", kOSBooleanTrue);
     fKeysUp = true;
     fDriverState = kRtlStateConnected;
-    // Turn on firmware rate adaptation, limited to the rates this AP supports
-    sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
-    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
     setProperty("sec-cfg-readback", (uint64_t)rd8(0x0680), 8);
     setProperty("cr-after-keys", (uint64_t)rd16(REG_CR), 16);
 }
@@ -2229,6 +2226,11 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     }
     if (!fAssocOk) { fDriverState = kRtlStateDisconnected; return false; }
 
+    // Before the handshake: after a disconnect the firmware holds data frames back until it is told about the new
+    // link, and our answers to the AP's key messages are data frames. The rates are limited to those of this AP.
+    sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
+    sendH2c(rtl8188f::buildH2cRaMask(0, fHt40Active, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
+
     if (fIsEncrypted) {
         if (!fHaveMsg1) {
             fRxWaitMs = 1500;
@@ -2242,8 +2244,6 @@ bool RtlWifiDriver::connectToCurrentTarget() {
         wr8(0x0680, 0x00);
         fKeysUp = true;
         fDriverState = kRtlStateConnected;
-        sendH2c(rtl8188f::buildH2cMediaStatus(true, 0));
-        sendH2c(rtl8188f::buildH2cRaMask(0, false, rtl8188f::buildRaConfig(fApIes, fApIeLen)));
     }
 
     if (fKeysUp) {
