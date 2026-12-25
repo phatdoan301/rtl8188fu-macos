@@ -17,6 +17,8 @@ jobs:
         run: |
           clang++ -std=c++14 -Wall -Wextra -Werror tests/hosttest.cpp -o /tmp/hosttest
           /tmp/hosttest
+          clang++ -std=c++14 -Wall -Wextra -Werror tests/nativetest.cpp -o /tmp/nativetest
+          /tmp/nativetest
 
       - uses: actions/checkout@v4
         with:

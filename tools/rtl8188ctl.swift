@@ -3,7 +3,7 @@ import IOKit
 
 let args = CommandLine.arguments
 guard args.count >= 2 else {
-    print("Usage: rtl8188ctl <status|scan|disconnect>")
+    print("Usage: rtl8188ctl <status|scan|disconnect|native>")
     exit(1)
 }
 
@@ -47,6 +47,23 @@ case "scan":
 case "disconnect":
     _ = IOConnectCallStructMethod(conn, 4, nil, 0, nil, nil)
     print("Disconnected.")
+case "native":
+    // Starts the experimental RtlWifiNative.kext. Undone by a restart.
+    let kr = IOConnectCallStructMethod(conn, 6, nil, 0, nil, nil)
+    switch kr {
+    case KERN_SUCCESS:
+        sleep(3)
+        let native = IOServiceGetMatchingService(0, IOServiceMatching("RtlWifiNative"))
+        guard native != 0 else {
+            print("Request accepted, but RtlWifiNative.kext did not start: it is not loaded, or it refused this macOS version.")
+            exit(1)
+        }
+        IOObjectRelease(native)
+        print("Native Wi-Fi started. Restart the Mac to turn it off.")
+    case kIOReturnNotPrivileged: print("Run this command with sudo."); exit(1)
+    case kIOReturnStillOpen: print("Native Wi-Fi was already started.")
+    default: print(String(format: "Error 0x%08x", UInt32(bitPattern: kr))); exit(1)
+    }
 default:
     print("Unknown command: \(args[1])")
     exit(1)

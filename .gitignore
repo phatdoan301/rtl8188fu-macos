@@ -6,3 +6,7 @@ artifact$/
 *.pkg
 src/RtlWifiSecrets.h
 .DS_Store
+native/include/AppleWifi15.hpp
+native/include/InfraProtocolStubs.inc
+native/include/KernelBuild.inc
+__pycache__/

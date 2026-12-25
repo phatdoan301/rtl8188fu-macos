@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>RtlWifiNative</string>
+	<key>CFBundleIdentifier</key><string>io.github.azizmaliz3.RtlWifiNative</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>RtlWifiNative</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>0.1.7</string>
+	<key>CFBundleVersion</key><string>0.1.7</string>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>RtlWifiNative</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>io.github.azizmaliz3.RtlWifiNative</string>
+			<key>IOClass</key><string>RtlWifiNative</string>
+			<key>IOProviderClass</key><string>RtlWifiNativeNub</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.driver.corecapture</key><string>1.0</string>
+		<key>com.apple.iokit.IO80211Family</key><string>1.0</string>
+		<key>com.apple.iokit.IONetworkingFamily</key><string>1.5.0</string>
+		<key>com.apple.iokit.IOSkywalkFamily</key><string>1.0</string>
+		<key>com.apple.kpi.bsd</key><string>8.0</string>
+		<key>com.apple.kpi.iokit</key><string>8.0</string>
+		<key>com.apple.kpi.libkern</key><string>8.0</string>
+		<key>com.apple.kpi.mach</key><string>8.0</string>
+	</dict>
+</dict>
+</plist>

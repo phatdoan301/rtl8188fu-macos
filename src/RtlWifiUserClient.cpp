@@ -12,6 +12,7 @@ const IOExternalMethodDispatch RtlWifiUserClient::sMethods[kRtlMethodCount] = {
     { (IOExternalMethodAction)&RtlWifiUserClient::sConnect,        0, sizeof(RtlWifiConnectReq), 0, 0 },
     { (IOExternalMethodAction)&RtlWifiUserClient::sDisconnect,     0, 0, 0, 0 },
     { (IOExternalMethodAction)&RtlWifiUserClient::sGetDiagnostics, 0, 0, 0, sizeof(RtlWifiDiagnostics) },
+    { (IOExternalMethodAction)&RtlWifiUserClient::sEnableNative,   0, 0, 0, 0 },
 };
 
 bool RtlWifiUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
@@ -81,4 +82,10 @@ IOReturn RtlWifiUserClient::sDisconnect(RtlWifiUserClient *t, void *, IOExternal
 IOReturn RtlWifiUserClient::sGetDiagnostics(RtlWifiUserClient *t, void *, IOExternalMethodArguments *a) {
     if (!t || !t->fDriver || t->isInactive() || !a->structureOutput) return kIOReturnBadArgument;
     return t->fDriver->ucGetDiagnostics(reinterpret_cast<RtlWifiDiagnostics *>(a->structureOutput));
+}
+
+IOReturn RtlWifiUserClient::sEnableNative(RtlWifiUserClient *t, void *, IOExternalMethodArguments *) {
+    if (!t || !t->fDriver || t->isInactive()) return kIOReturnNotAttached;
+    const IOReturn r = clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator);
+    return r == kIOReturnSuccess ? t->fDriver->ucEnableNative() : r;
 }

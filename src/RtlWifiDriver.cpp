@@ -1935,6 +1935,13 @@ void RtlWifiDriver::trackLink() {
 
 // Active scan of channels 1..13: two broadcast probe requests per channel, then collect beacons and
 // probe responses (synchronous bulk-IN reads). Unique BSSIDs are published as scan-NN properties.
+static uint64_t uptimeMs() {
+    uint64_t now, ns;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    return ns / 1000000;
+}
+
 struct RtlScanEntry { uint8_t bssid[6]; char ssid[33]; uint8_t ch; uint8_t sec; int8_t rssiDbm; };
 
 void RtlWifiDriver::scanAll() {
@@ -1949,16 +1956,24 @@ void RtlWifiDriver::scanAll() {
     uint32_t frames = 0;
 
     for (uint8_t ch = 1; ch <= 13 && !fStopping; ch++) {
-        if (setChannel20(ch) != kIOReturnSuccess) continue;
+        if (!(fScanMask & (1u << ch)) || setChannel20(ch) != kIOReturnSuccess) continue;
         txProbeRequest(ch, 0x04, 'a', false); IOSleep(5);
         txProbeRequest(ch, 0x00, 'a', false); IOSleep(5);
         int idle = 0;
-        for (int i = 0; i < 35 && idle < 3 && !fStopping; i++) {
-            uint32_t got = 0;
-            IOReturn r = fPipeIn->io(md, kBuf, got, 100);
+        const uint64_t dwellStart = uptimeMs();
+        for (int i = 0; !fStopping && (fNativeScan || (i < 35 && idle < 3)); i++) {
+            uint32_t got = 0, wait = 100;
+            if (fNativeScan) {
+                // macOS gives up on a scan after 20 s, and 35 frames can take 3.5 s on a channel
+                const uint64_t spent = uptimeMs() - dwellStart;
+                if (spent + 10 > RTL_NATIVE_DWELL_MS) break;
+                if (wait > RTL_NATIVE_DWELL_MS - spent) wait = static_cast<uint32_t>(RTL_NATIVE_DWELL_MS - spent);
+            }
+            IOReturn r = fPipeIn->io(md, kBuf, got, wait);
             if (r == kIOReturnTimeout) { idle++; continue; }
             idle = 0;
             if (usbErrorHaltsPipe(r)) fPipeIn->clearStall(true);
+            if (fNativeScan && r != kIOReturnSuccess) IOSleep(5);   // unplugged: do not spin until the time is up
             if (r != kIOReturnSuccess || got < 24) continue;
 
             uint32_t d0 = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
@@ -1998,6 +2013,15 @@ void RtlWifiDriver::scanAll() {
                 ie += 2 + len;
             }
 
+            if (fNativeScan) {
+                if (end <= off + 36) continue;
+                const rtl8188f::PhyStatus phy =
+                    rtl8188f::parsePhyStatus(buf + 24, (d0 >> 26) & 1 ? ((d0 >> 16) & 0xf) * 8 : 0, buf[12] & 0x7f);
+                rtlNativeRecord(fNativeScan, bssid, apCh, phy.hasRssi ? phy.rssiDbm : -90,
+                                (uint16_t)(buf[off + 32] | (buf[off + 33] << 8)), cap, buf + off + 36, end - (off + 36));
+                continue;
+            }
+
             bool known = false;
             for (unsigned k = 0; k < n; k++)
                 if (memcmp(list[k].bssid, bssid, 6) == 0) { known = true; break; }
@@ -2021,6 +2045,7 @@ void RtlWifiDriver::scanAll() {
         }
     }
     md->release();
+    if (fNativeScan) return;                             // the menu app's list stays as it was
 
     memset(&fScanList, 0, sizeof(fScanList));
     fScanList.abiVersion = RTL_WIFI_ABI_VERSION;
@@ -3203,6 +3228,73 @@ IOReturn RtlWifiDriver::ucStartScan() {
         return kIOReturnSuccess;
     };
     return getCommandGate() ? getCommandGate()->runAction(fn) : fn(this, nullptr, nullptr, nullptr, nullptr);
+}
+
+// ---------- experimental native Wi-Fi kext ----------
+
+IOReturn RtlWifiDriver::nativeMac(uint8_t *mac) {
+    if (!mac) return kIOReturnBadArgument;
+    memcpy(mac, &fEfuse[0xd7], 6);
+    return kIOReturnSuccess;
+}
+
+IOReturn RtlWifiDriver::nativeScan(RtlNativeBssList *out, uint32_t channelMask) {
+    if (!out || !getCommandGate()) return kIOReturnBadArgument;
+    auto fn = [](OSObject *owner, void *arg0, void *arg1, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        if (d->isInactive() || d->fStopping || !d->fPipeIn) return kIOReturnNotReady;
+        Busy busy(d);
+        d->fNativeScan = static_cast<RtlNativeBssList *>(arg0);
+        d->fScanMask = *static_cast<uint32_t *>(arg1);
+        const IOReturn r = d->ucStartScan();
+        d->fNativeScan = nullptr;
+        d->fScanMask = RTL_NATIVE_ALL_CHANNELS;
+        return r;
+    };
+    memset(out, 0, sizeof(*out));
+    out->version = RTL_NATIVE_BRIDGE_VERSION;
+    return getCommandGate()->runAction(fn, out, &channelMask);
+}
+
+// Publishes the nub that RtlWifiNative.kext matches on. Nothing else starts that kext.
+IOReturn RtlWifiDriver::ucEnableNative() {
+    auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        if (d->fStopping) return kIOReturnNotReady;
+        if (d->fNativeEnabled) return kIOReturnStillOpen;
+        auto *nub = OSTypeAlloc(RtlWifiNativeNub);
+        if (!nub) return kIOReturnNoMemory;
+        bool ok = nub->init() && nub->attach(d);
+        if (ok && !nub->start(d)) { nub->detach(d); ok = false; }
+        if (ok) { nub->registerService(); d->fNativeEnabled = true; }
+        nub->release();
+        return ok ? kIOReturnSuccess : kIOReturnError;
+    };
+    return getCommandGate() ? getCommandGate()->runAction(fn) : kIOReturnNotReady;
+}
+
+OSDefineMetaClassAndStructors(RtlWifiNativeNub, IOService)
+
+IOReturn RtlWifiNativeNub::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    auto *d = OSDynamicCast(RtlWifiDriver, getProvider());
+    if (!d || !name) return kIOReturnNotAttached;
+    if (name->isEqualTo(RTL_NATIVE_FN_MAC)) return d->nativeMac(static_cast<uint8_t *>(p1));
+    if (name->isEqualTo(RTL_NATIVE_FN_SCAN))
+        return d->nativeScan(static_cast<RtlNativeBssList *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+    if (name->isEqualTo(RTL_NATIVE_FN_WORKLOOP)) {
+        auto *next = static_cast<IOWorkLoop *>(p1), *old = fWorkLoop;
+        if (next) next->retain();
+        fWorkLoop = next;
+        if (old) old->release();
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
+void RtlWifiNativeNub::free() {
+    if (fWorkLoop) fWorkLoop->release();
+    fWorkLoop = nullptr;
+    IOService::free();
 }
 
 // Bug #5: Gate ucGetScanResults() so MenuBar never reads a half-zeroed fScanList mid-scan

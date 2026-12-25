@@ -16,6 +16,7 @@
 #include "RtlWifiTxQueue.hpp"
 #include "RtlWifiLink.hpp"
 #include "RtlWifiAsyncRing.hpp"
+#include "RtlWifiNativeBridge.h"
 
 struct RtlReg32Val;
 struct RtlRfRegVal;
@@ -171,6 +172,9 @@ class RtlWifiDriver : public IOEthernetController {
     char     fTargetSsid[RTL_WIFI_MAX_SSID_LEN + 1];
     uint8_t  fTargetSsidLen;
     RtlWifiScanList fScanList;
+    RtlNativeBssList *fNativeScan = nullptr;     // set while a scan runs for the native Wi-Fi kext
+    uint32_t          fScanMask = RTL_NATIVE_ALL_CHANNELS;
+    bool              fNativeEnabled = false;
     void     sendH2c(const rtl8188f::H2cCommand &cmd);
     void     txBeComplete(unsigned idx, IOReturn status);
     void     txHiComplete(unsigned idx, IOReturn status);
@@ -268,10 +272,25 @@ public:
     // IOUserClient runtime control API (used by RtlWifiMenuBar.app & rtl8188ctl)
     IOReturn ucGetStatus(RtlWifiStatus *out);
     IOReturn ucStartScan();
+    IOReturn ucEnableNative();
+    IOReturn nativeScan(RtlNativeBssList *out, uint32_t channelMask);
+    IOReturn nativeMac(uint8_t *mac);
     IOReturn ucGetScanResults(RtlWifiScanList *out);
     IOReturn ucConnect(const RtlWifiConnectReq *req);
     IOReturn ucDisconnect();
     IOReturn ucGetDiagnostics(RtlWifiDiagnostics *out);
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+};
+
+// Published only on request (rtl8188ctl native): the provider of the experimental RtlWifiNative.kext
+class RtlWifiNativeNub : public IOService {
+    OSDeclareDefaultStructors(RtlWifiNativeNub)
+public:
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+    IOWorkLoop *getWorkLoop() const override { return fWorkLoop ? fWorkLoop : IOService::getWorkLoop(); }
+    void free() override;
+private:
+    IOWorkLoop *fWorkLoop;       // the native kext's own, see RTL_NATIVE_FN_WORKLOOP
 };
 #endif

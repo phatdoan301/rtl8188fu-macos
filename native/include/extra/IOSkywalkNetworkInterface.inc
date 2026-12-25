@@ -1,0 +1,2 @@
+    struct RegistrationInfo;
+    struct IOSkywalkTSOOptions;

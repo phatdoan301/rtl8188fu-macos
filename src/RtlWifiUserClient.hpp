@@ -35,6 +35,7 @@ private:
     static IOReturn sConnect(RtlWifiUserClient *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sDisconnect(RtlWifiUserClient *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetDiagnostics(RtlWifiUserClient *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sEnableNative(RtlWifiUserClient *target, void *ref, IOExternalMethodArguments *args);
 };
 
 #endif /* RTL_WIFI_USER_CLIENT_HPP */

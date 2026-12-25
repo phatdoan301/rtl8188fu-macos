@@ -19,7 +19,8 @@ enum RtlWifiUserClientSelector {
     kRtlMethodConnect        = 3,
     kRtlMethodDisconnect     = 4,
     kRtlMethodGetDiagnostics = 5,
-    kRtlMethodCount          = 6
+    kRtlMethodEnableNative   = 6,      // administrator only
+    kRtlMethodCount          = 7
 };
 
 enum RtlWifiSecurityType {
