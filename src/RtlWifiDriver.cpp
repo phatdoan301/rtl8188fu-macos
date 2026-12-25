@@ -1937,6 +1937,9 @@ void RtlWifiDriver::trackLink() {
         sendH2c(rtl8188f::buildH2cRssi(0, fSignal.aboveFloor()));
         setProperty("rssi-dbm", (uint64_t)(int64_t)fLastRssiDbm, 32);
     }
+    setProperty("tx-rate-mbps", (uint64_t)fTxRate.mbps(), 32);
+    setProperty("tx-rate-reports", (uint64_t)fTxRateReports, 32);
+    setProperty("rx-rate-mbps", (uint64_t)fRxRate.mbps(), 32);
     if (fCfo.update()) {
         writeCrystalCap(fCfo.capacitor());
         writeAtc(fCfo.atc());
@@ -2192,7 +2195,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     fHaveMsg1 = fHaveMsg3 = fNewMsg1 = false;
     fMsg1Repeats = 0;
     endBaSessions();
-    fSignal.reset();
+    fSignal.reset(); fTxRate = fRxRate = rtl8188f::LinkRate();
     fCfo.begin(fEfuse[0xb9] & 0x3f);                   // start from the factory value, not from the last AP
     writeCrystalCap(fCfo.capacitor());
     writeAtc(true);
@@ -2331,6 +2334,7 @@ bool RtlWifiDriver::startHardware(IOService *provider) {
     fAmsduSubframes = 0; fRoamCount = 0;
     fTxSeq = 0; fTxBa.reset(false); fAmpdu = rtl8188f::AmpduLimits{}; fTxBaTimer = nullptr;
     fTxBaStarted = fTxBaFailed = fTxAmpduFrames = 0;
+    fTxRateReports = 0;
     fSignal.reset(); fCrystalCap = 0; fAtcOn = false;
     fTxPumping = false; fTxUrgentCount = fTxAckCount = fTxAcksReplaced = fTxUrgentDrops = 0; fPendingGtkLen = 0; fHavePendingGtk = false;
     fDriverState = kRtlStateDisconnected; fLastRssiDbm = -65;
@@ -2872,12 +2876,21 @@ void RtlWifiDriver::handleRx(const uint8_t *buf, uint32_t len) {
         uint32_t next    = pos + ((pktlen + drvinfo + shift + 24u + 7u) & ~7u);
         if (pktlen == 0 || off + pktlen > len) break;
 
+        if ((rtl8188f::getLe32(buf + pos + 8) >> 28) & 1u) {     // a message from the firmware, not a frame
+            if (rtl8188f::parseRateReport(buf + off, pktlen, fTxRate)) fTxRateReports++;
+            pos = next;
+            continue;
+        }
         const bool good = !((d0 >> 14) & 1u) && !((d0 >> 15) & 1u);          // no CRC or decryption error
         if (good && ((d0 >> 26) & 1u) && pktlen >= 24 && fHaveAp &&
             ((buf[off] >> 2) & 3u) != 1 && memcmp(buf + off + 10, fApBssid, 6) == 0) {   // from our AP, not a control frame
             const rtl8188f::PhyStatus ps = rtl8188f::parsePhyStatus(buf + pos + 24u, drvinfo, d3 & 0x7Fu);
             if (ps.hasRssi) fSignal.add(ps.rssiDbm);
             if (ps.hasCfo)  fCfo.add(ps.cfoTail);
+            if ((buf[off] & 0x4cu) == 0x08u && !(buf[off + 4] & 1u)) {   // with data and for one station: broadcasts are slow
+                fRxRate.index = d3 & 0x7Fu;
+                fRxRate.shortGi = (rtl8188f::getLe32(buf + pos + 16) & 1u) != 0;
+            }
         }
         if (good) {
             rxFrame(buf + off, pktlen, d0);
@@ -3273,7 +3286,7 @@ IOReturn RtlWifiDriver::ucGetStatus(RtlWifiStatus *out) {
         o->state          = d->fDriverState;
         o->channel        = d->fApChannel;
         o->rssiDbm        = d->fLastRssiDbm;
-        o->linkSpeedMbps  = d->fKeysUp ? 72u : 0u;
+        o->linkSpeedMbps  = d->fKeysUp ? d->linkRate().mbps() : 0u;
         o->txPackets      = d->fNetTxPackets;
         o->txErrors       = d->fNetTxErrors;
         o->rxPackets      = d->fNetRxPackets;
