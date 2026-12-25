@@ -29,12 +29,10 @@ bool RtlWifiUserClient::start(IOService *provider) {
     return true;
 }
 
-void RtlWifiUserClient::stop(IOService *provider) {
-    if (fDriver) {
-        fDriver->release();
-        fDriver = nullptr;
-    }
-    super::stop(provider);
+// Not in stop(): a call from the app may still be using the driver then. After its own stop() the driver refuses work.
+void RtlWifiUserClient::free() {
+    OSSafeReleaseNULL(fDriver);
+    super::free();
 }
 
 IOReturn RtlWifiUserClient::clientClose() {

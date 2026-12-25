@@ -15,7 +15,7 @@ public:
                               UInt32 type,
                               OSDictionary *properties) override;
     virtual bool start(IOService *provider) override;
-    virtual void stop(IOService *provider) override;
+    virtual void free() override;
     virtual IOReturn clientClose() override;
     virtual IOReturn externalMethod(uint32_t selector,
                                     IOExternalMethodArguments *args,
