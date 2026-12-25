@@ -2278,7 +2278,7 @@ bool RtlWifiDriver::connectToCurrentTarget() {
     if (fKeysUp) {
         fTxBa.reset(fApHasWmm && fAmpdu.ht);
         setBssidFilter(true);
-        setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium(), 72200000ULL);
+        if (!forNative()) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getCurrentMedium(), 72200000ULL);
         fWantLink = true;
         fReconnect.reset();
         if (fNetifEnabled) startRx();
@@ -2518,7 +2518,7 @@ IOReturn RtlWifiDriver::enable(IONetworkInterface *) {
     fNetifEnabled = true;            // before the queue starts: outputPacket() checks it
     getOutputQueue()->setCapacity(128);
     getOutputQueue()->start();
-    setLinkStatus((fKeysUp ? kIONetworkLinkActive : 0) | kIONetworkLinkValid, getCurrentMedium(), 72200000ULL);
+    setLinkStatus((fKeysUp && !forNative() ? kIONetworkLinkActive : 0) | kIONetworkLinkValid, getCurrentMedium(), 72200000ULL);
     startRx();
     return kIOReturnSuccess;
 }
@@ -2552,7 +2552,7 @@ void RtlWifiDriver::txBeComplete(unsigned idx, IOReturn status) {
         fTxNeedsReset = true;
         kickWatchdog(fTxRecoverRun);
     }
-    if (!isInactive()) pumpTx();
+    if (!isInactive()) { pumpTx(); drainAir(); }
 }
 
 void RtlWifiDriver::txHiComplete(unsigned idx, IOReturn status) {
@@ -2563,12 +2563,31 @@ void RtlWifiDriver::txHiComplete(unsigned idx, IOReturn status) {
         fTxHiNeedsReset = true;
         kickWatchdog(fTxRecoverRun);
     }
-    if (!isInactive()) pumpTx();
+    if (!isInactive()) { pumpTx(); drainAir(); }
+}
+
+// From en0
+UInt32 RtlWifiDriver::outputPacket(mbuf_t packet, void *) {
+    if (!forNative()) return queuePacket(packet);
+    freePacket(packet);                                          // its address is not the one the AP knows
+    return kIOReturnOutputDropped;
+}
+
+// From enX. Takes no more than fits, so that the ring fills up and macOS slows down instead of losing packets.
+void RtlWifiDriver::drainAir() {
+    static constexpr uint32_t kBacklog = 48;                     // below the size of every class of fTxQueue
+    mbuf_t packet = nullptr;
+    if (!fNative.wake) return;
+    while (fTxQueue.size() < kBacklog && fNative.toAir.pop(packet)) {
+        if (forNative()) queuePacket(packet);
+        else             freePacket(packet);
+    }
+    if (fNative.toAir.popped()) fNative.wake(fNative.host, true);
 }
 
 // Queues the packet in the driver, so that small urgent packets can pass bulk data, and starts sending.
 // Runs on the work loop, like the USB completions and the watchdog.
-UInt32 RtlWifiDriver::outputPacket(mbuf_t packet, void *) {
+UInt32 RtlWifiDriver::queuePacket(mbuf_t packet) {
     size_t pktlen = 0;
     for (mbuf_t m = packet; m; m = mbuf_next(m)) pktlen += mbuf_len(m);
     if (!fNetifEnabled || !fKeysUp || !fHaveAp || pktlen < 14 || pktlen > 1514) {
@@ -2836,7 +2855,15 @@ void RtlWifiDriver::handleRx(const uint8_t *buf, uint32_t len) {
         }
         pos = next;
     }
-    if (fRxQueued > 0 && fNetif) { fRxQueued = 0; fNetif->flushInputQueue(); }
+    flushRx();
+}
+
+// Tells the network stack about the packets queued since the last call
+void RtlWifiDriver::flushRx() {
+    if (fRxQueued == 0) return;
+    fRxQueued = 0;
+    if (forNative())  { if (fNative.wake) fNative.wake(fNative.host, false); }
+    else if (fNetif) fNetif->flushInputQueue();
 }
 
 // Same length fix-up IONetworkInterface::inputPacket() does when it is given a length
@@ -2850,7 +2877,10 @@ void RtlWifiDriver::deliverRx(mbuf_t chain) {
     while (chain) {
         mbuf_t next = mbuf_nextpkt(chain);
         mbuf_setnextpkt(chain, nullptr);
-        if (fNetif && fNetifEnabled) {
+        if (forNative()) {
+            if (fNative.wake && fNative.toHost.push(chain)) { fRxQueued++; fNetRxPackets++; }
+            else                            { freePacket(chain); fNetRxDropped++; }
+        } else if (fNetif && fNetifEnabled) {
             fNetif->inputPacket(chain, 0, IONetworkInterface::kInputOptionQueuePacket);
             fRxQueued++;
             fNetRxPackets++; if (fNetStats) fNetStats->inputPackets++;
@@ -2920,7 +2950,7 @@ void RtlWifiDriver::onReorderTimer(IOTimerEventSource *) {
         }
         if (win.storedCount() > 0) held = true;
     }
-    if (fRxQueued > 0 && fNetif) { fRxQueued = 0; fNetif->flushInputQueue(); }
+    flushRx();
     if (held) armReorderTimer();
 }
 
@@ -3174,6 +3204,7 @@ void RtlWifiDriver::onWatchdogTick(IOTimerEventSource *sender) {
         handleGtkRekey(fPendingGtk, fPendingGtkLen);
     }
     recoverUsb();
+    if (forNative()) { pumpTx(); drainAir(); }                   // after a lost link no completion does it: enX would stay stuck
     if (fBaStatsDirty || fRxBaMpdus || fRxDuplicates) { fBaStatsDirty = false; publishBaStats(); }
     fTxBa.tick();
     if (fDriverState == kRtlStateConnected && fKeysUp) trackLink();
@@ -3322,6 +3353,47 @@ IOReturn RtlWifiDriver::nativeJoin(RtlNativeJoin *join) {
     }, join);
 }
 
+IOReturn RtlWifiDriver::nativeAttach(RtlNativeData::Wake wake, void *host, RtlNativeData **data) {
+    if (!wake || !data || !getCommandGate()) return kIOReturnBadArgument;
+    const IOReturn r = getCommandGate()->runAction([](OSObject *owner, void *arg0, void *arg1, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        RtlNativeData &n = d->fNative;
+        if (d->fStopping || n.wake) return kIOReturnNotReady;
+        if (!n.airLock.l)  n.airLock.l  = IOSimpleLockAlloc();
+        if (!n.hostLock.l) n.hostLock.l = IOSimpleLockAlloc();
+        if (!n.air) {
+            n.air = IOInterruptEventSource::interruptEventSource(
+                d, OSMemberFunctionCast(IOInterruptEventSource::Action, d, &RtlWifiDriver::onAir));
+            if (n.air && d->getWorkLoop()->addEventSource(n.air) != kIOReturnSuccess) OSSafeReleaseNULL(n.air);
+        }
+        if (!n.airLock.l || !n.hostLock.l || !n.air) return kIOReturnNoMemory;
+        n.air->enable();
+        n.host = arg1;
+        n.wake = reinterpret_cast<RtlNativeData::Wake>(arg0);
+        n.toAir.open();
+        n.toHost.open();
+        return kIOReturnSuccess;
+    }, reinterpret_cast<void *>(wake), host);
+    if (r == kIOReturnSuccess) *data = &fNative;
+    return r;
+}
+
+IOReturn RtlWifiDriver::nativeDetach() {
+    if (!getCommandGate()) return kIOReturnNotReady;
+    return getCommandGate()->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+        auto *d = static_cast<RtlWifiDriver *>(owner);
+        RtlNativeData &n = d->fNative;
+        if (!n.wake) return kIOReturnNotReady;
+        n.wake = nullptr;
+        n.toAir.close();
+        n.toHost.close();
+        mbuf_t packet = nullptr;
+        while (n.toAir.pop(packet))  d->freePacket(packet);
+        while (n.toHost.pop(packet)) d->freePacket(packet);
+        return kIOReturnSuccess;
+    });
+}
+
 // Publishes the nub that RtlWifiNative.kext matches on. Nothing else starts that kext.
 IOReturn RtlWifiDriver::ucEnableNative() {
     auto fn = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -3348,6 +3420,9 @@ IOReturn RtlWifiNativeNub::callPlatformFunction(const OSSymbol *name, bool wait,
     if (name->isEqualTo(RTL_NATIVE_FN_SCAN))
         return d->nativeScan(static_cast<RtlNativeBssList *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
     if (name->isEqualTo(RTL_NATIVE_FN_JOIN))   return d->nativeJoin(static_cast<RtlNativeJoin *>(p1));
+    if (name->isEqualTo(RTL_NATIVE_FN_ATTACH))
+        return d->nativeAttach(reinterpret_cast<RtlNativeData::Wake>(p1), p2, static_cast<RtlNativeData **>(p3));
+    if (name->isEqualTo(RTL_NATIVE_FN_DETACH)) return d->nativeDetach();
     if (name->isEqualTo(RTL_NATIVE_FN_LEAVE))  return d->ucDisconnect();
     if (name->isEqualTo(RTL_NATIVE_FN_LINKED)) return d->nativeLinked() ? kIOReturnSuccess : kIOReturnNotReady;
     if (name->isEqualTo(RTL_NATIVE_FN_WORKLOOP)) {
@@ -3502,6 +3577,13 @@ bool RtlWifiDriver::willTerminate(IOService *provider, IOOptionBits options) {
     return super::willTerminate(provider, options);
 }
 
+void RtlWifiDriver::free() {
+    if (fNative.airLock.l)  IOSimpleLockFree(fNative.airLock.l);
+    if (fNative.hostLock.l) IOSimpleLockFree(fNative.hostLock.l);
+    fNative.airLock.l = fNative.hostLock.l = nullptr;
+    super::free();
+}
+
 bool RtlWifiDriver::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
     return super::didTerminate(provider, options, defer);
 }
@@ -3515,6 +3597,12 @@ void RtlWifiDriver::stop(IOService *provider) {
     if (fPipeOut3) fPipeOut3->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
     if (fPipeOut2) fPipeOut2->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
     waitForUsers();                                              // before the timers and pipes they use are freed
+    nativeDetach();                                              // RtlWifiNative has done so already, unless it failed to start
+    if (fNative.air) {
+        fNative.air->disable();
+        if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fNative.air);
+        OSSafeReleaseNULL(fNative.air);
+    }
     if (fWatchdogTimer) {
         fWatchdogTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWatchdogTimer);

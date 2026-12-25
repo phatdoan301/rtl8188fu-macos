@@ -20,6 +20,9 @@
 #define RTL_NATIVE_FN_JOIN "RtlWifiNative.Join2"   // param1: RtlNativeJoin *. Blocks until joined or failed.
 #define RTL_NATIVE_FN_LEAVE "RtlWifiNative.Leave"
 #define RTL_NATIVE_FN_LINKED "RtlWifiNative.Linked"   // success while the network joined last is still up
+// param1: RtlNativeData::Wake, param2: its first argument, param3: RtlNativeData ** (out). The number goes up with the struct.
+#define RTL_NATIVE_FN_ATTACH "RtlWifiNative.Attach1"
+#define RTL_NATIVE_FN_DETACH "RtlWifiNative.Detach"   // afterwards the driver does not call Wake any more
 #define RTL_NATIVE_FN_WORKLOOP "RtlWifiNative.WorkLoop"   // param1 IOWorkLoop *, or null: what the nub's getWorkLoop() returns
 
 struct RtlNativeBss {

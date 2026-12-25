@@ -70,8 +70,22 @@ public:
 };
 
 // com.apple.iokit.IOSkywalkFamily
+class IOSkywalkPacket {               // only the plain functions are used, bound by name; the layout does not matter
+public:
+    IOReturn prepare(IOSkywalkPacketQueue *, unsigned long long, unsigned);
+    uint64_t getDataVirtualAddress() const;
+    uint32_t getDataLength() const;
+    uint32_t getDataOffset() const;
+    IOReturn setDataOffsetAndLength(unsigned short offset, unsigned length);
+};
+class IOSkywalkNetworkPacket : public IOSkywalkPacket {
+public:
+    IOReturn setLinkHeaderLength(unsigned char);
+};
 class IOSkywalkPacketBufferPool {
 public:
+    IOReturn allocatePacket(IOSkywalkPacket **, unsigned options);    // 1 = do not sleep
+    void deallocatePacket(IOSkywalkPacket *);
     struct PoolOptions {
         uint32_t packetCount, bufferCount, bufferSize, maxBuffersPerPacket, memorySegmentSize, flags;
         const void *dmaSpecification;                      // 0x18, null = no DMA mapping
@@ -82,18 +96,21 @@ public:
 };
 class IOSkywalkTxSubmissionQueue {
 public:
+    IOReturn requestDequeue(void *refcon, unsigned options);          // 1 = only signal, takes no gate
     typedef unsigned (*Action)(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, unsigned, void *);
     static IOEventSource *withPool(IOSkywalkPacketBufferPool *, unsigned capacity, unsigned id, OSObject *owner,
                                    Action, void *refcon, unsigned options);
 };
 class IOSkywalkTxCompletionQueue {
 public:
+    IOReturn enqueuePackets(IOSkywalkPacket *const *, unsigned count, unsigned options);
     typedef unsigned (*Action)(OSObject *, IOSkywalkTxCompletionQueue *, IOSkywalkPacket **, unsigned, void *);
     static IOEventSource *withPool(IOSkywalkPacketBufferPool *, unsigned capacity, unsigned id, OSObject *owner,
                                    Action, void *refcon, unsigned options);
 };
 class IOSkywalkRxCompletionQueue {
 public:
+    IOReturn requestEnqueue(void *refcon, unsigned options);          // 1 = only signal, takes no gate
     typedef unsigned (*Action)(OSObject *, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **, unsigned, void *);
     static IOEventSource *withPool(IOSkywalkPacketBufferPool *, unsigned capacity, unsigned id, OSObject *owner,
                                    Action, void *refcon, unsigned options);

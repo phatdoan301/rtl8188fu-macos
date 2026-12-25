@@ -256,7 +256,7 @@ static IOReturn versionString(apple80211_version_data *data, const char *text) {
 }
 
 IOReturn RtlWifiNative::getDRIVER_VERSION(IO80211SkywalkInterface *, apple80211_version_data *data) {
-    return versionString(data, "RtlWifiNative 0.2");
+    return versionString(data, "RtlWifiNative 0.3");
 }
 
 IOReturn RtlWifiNative::getHARDWARE_VERSION(IO80211SkywalkInterface *, apple80211_version_data *data) {
@@ -522,10 +522,107 @@ bool RtlWifiNativeInterface::setUp(RtlWifiNative *controller) {
     return true;
 }
 
-// Nothing is sent while the link is down. Taking no packet leaves them in the ring.
-static unsigned txSubmit(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, unsigned, void *) { return 0; }
+// ---- data. Packets are copied, so that none of macOS's is held here and stopping has nothing to give back.
+
+static bool mapped(uint64_t address) { return address >> 63; }   // a kernel address
+
+// nullptr: too short, too long or no memory
+static mbuf_t copyOut(const IOSkywalkPacket *packet, uint32_t bufferSize) {
+    const uint32_t offset = packet->getDataOffset(), length = packet->getDataLength();
+    const uint64_t data = packet->getDataVirtualAddress();
+    mbuf_t m = nullptr;
+    if (length < 14 || length > 1514 || offset > bufferSize - length || !mapped(data)) return nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &m) != 0) return nullptr;  // one cluster, 2048 bytes
+    memcpy(mbuf_data(m), reinterpret_cast<const uint8_t *>(data) + offset, length);
+    mbuf_setlen(m, length);
+    mbuf_pkthdr_setlen(m, length);
+    return m;
+}
+
+IOSkywalkPacket *RtlWifiNativeInterface::copyIn(mbuf_t frame) {
+    const size_t length = mbuf_pkthdr_len(frame);
+    IOSkywalkPacket *packet = nullptr;
+    if (length < 14 || length > kPacketSize || fRxPool->allocatePacket(&packet, 1) != kIOReturnSuccess) return nullptr;
+    // No queue is named: completing a packet to the receive queue panics
+    if (packet->prepare(nullptr, 0, 0) == kIOReturnSuccess && mapped(packet->getDataVirtualAddress()) &&
+        mbuf_copydata(frame, 0, length, reinterpret_cast<void *>(packet->getDataVirtualAddress())) == 0 &&
+        packet->setDataOffsetAndLength(0, static_cast<unsigned>(length)) == kIOReturnSuccess &&
+        static_cast<IOSkywalkNetworkPacket *>(packet)->setLinkHeaderLength(14) == kIOReturnSuccess) return packet;
+    fRxPool->deallocatePacket(packet);
+    return nullptr;
+}
+
+// macOS has packets to send. Returns how many were taken; after 0 it waits for requestDequeue().
+unsigned RtlWifiNativeInterface::txSubmit(OSObject *owner, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *packets,
+                                          unsigned count, void *) {
+    auto *me = static_cast<RtlWifiNativeInterface *>(owner);
+    IOSkywalkPacket *taken[32];
+    unsigned n = 0;
+    for (; n < count && n < 32; n++) {
+        if (me->fData && me->fData->toAir.room() == 0) break;    // the driver calls wake() when there is room
+        mbuf_t m = me->fData ? copyOut(packets[n], kPacketSize) : nullptr;
+        if (m && !me->fData->toAir.push(m)) mbuf_freem(m);
+        taken[n] = packets[n];
+    }
+    if (n == 0) return 0;
+    if (me->fData) me->fData->air->interruptOccurred(nullptr, nullptr, 0);
+    // Frees them. If that fails they stay with macOS and are offered again.
+    return reinterpret_cast<IOSkywalkTxCompletionQueue *>(me->fTxComp)->enqueuePackets(taken, n, 0) == kIOReturnSuccess ? n : 0;
+}
+
 static unsigned txComplete(OSObject *, IOSkywalkTxCompletionQueue *, IOSkywalkPacket **, unsigned, void *) { return 0; }
-static unsigned rxComplete(OSObject *, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **, unsigned, void *) { return 0; }
+
+// Called after requestEnqueue(), again and again until it returns 0
+unsigned RtlWifiNativeInterface::rxFill(OSObject *owner, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **packets,
+                                        unsigned count, void *) {
+    auto *me = static_cast<RtlWifiNativeInterface *>(owner);
+    unsigned n = 0;
+    mbuf_t m = nullptr;
+    while (n < count && me->fData && me->fData->toHost.pop(m)) {
+        if (IOSkywalkPacket *packet = me->copyIn(m)) packets[n++] = packet;
+        mbuf_freem(m);
+    }
+    return n;
+}
+
+// Called by RtlWifiDriver with its own gate closed: may only signal
+void RtlWifiNativeInterface::wake(void *owner, bool room) {
+    auto *me = static_cast<RtlWifiNativeInterface *>(owner);
+    if (room) reinterpret_cast<IOSkywalkTxSubmissionQueue *>(me->fTxSub)->requestDequeue(nullptr, 1);
+    else      reinterpret_cast<IOSkywalkRxCompletionQueue *>(me->fRxComp)->requestEnqueue(nullptr, 1);
+}
+
+// macOS turns the interface on and off here. Nothing else enables the queues.
+IOReturn RtlWifiNativeInterface::enable(unsigned options) {
+    const IOReturn r = super::enable(options);
+    if (r == kIOReturnSuccess)
+        fOwner->getWorkQueue()->runAction(&RtlWifiNativeInterface::switchGated, this, this, nullptr, nullptr, nullptr);
+    return r;
+}
+
+IOReturn RtlWifiNativeInterface::disable(unsigned options) {
+    const IOReturn r = super::disable(options);
+    fOwner->getWorkQueue()->runAction(&RtlWifiNativeInterface::switchGated, this, nullptr, nullptr, nullptr, nullptr);
+    return r;
+}
+
+// Sending goes on last and off first: a packet that was taken can always be given back
+IOReturn RtlWifiNativeInterface::switchGated(OSObject *owner, void *on, void *, void *, void *) {
+    auto *me = static_cast<RtlWifiNativeInterface *>(owner);
+    if (me->fQueued != 3) return kIOReturnNotReady;              // before start() or after stop()
+    LOG("data %s", on ? "on" : "off");
+    if (on) {
+        me->fTxComp->enable();
+        me->fRxComp->enable();
+        me->fTxSub->enable();
+        wake(me, false);                                         // for what arrived while it was off
+    } else {
+        me->fTxSub->disable();
+        me->fRxComp->disable();
+        me->fTxComp->disable();
+    }
+    return kIOReturnSuccess;
+}
 
 bool RtlWifiNativeInterface::createQueues() {
     const IOSkywalkPacketBufferPool::PoolOptions options = { kPoolPackets, kPoolPackets, kPacketSize, 1, 0, 0, nullptr, 0 };
@@ -536,7 +633,7 @@ bool RtlWifiNativeInterface::createQueues() {
         return false;
     }
     fTxSub  = IOSkywalkTxSubmissionQueue::withPool(fTxPool, kQueueDepth, 0, this, &txSubmit, nullptr, 0);
-    fRxComp = IOSkywalkRxCompletionQueue::withPool(fRxPool, kQueueDepth, 0, this, &rxComplete, nullptr, 0);
+    fRxComp = IOSkywalkRxCompletionQueue::withPool(fRxPool, kQueueDepth, 0, this, &rxFill, nullptr, 0);
     fTxComp = IOSkywalkTxCompletionQueue::withPool(fTxPool, kQueueDepth, 0, this, &txComplete, nullptr, 0);
     if (!fTxSub || !fRxComp || !fTxComp) {
         LOG("no packet queue: tx %d, tx done %d, rx %d", fTxSub != nullptr, fTxComp != nullptr, fRxComp != nullptr);
@@ -551,6 +648,8 @@ bool RtlWifiNativeInterface::createQueues() {
 }
 
 void RtlWifiNativeInterface::releaseQueues() {
+    if (fData) fOwner->detachData();                             // the driver does not call wake() after this
+    fData = nullptr;
     IOEventSource *sources[] = { fTxSub, fTxComp, fRxComp };
     for (uint32_t i = 0; i < fQueued; i++) {
         sources[i]->disable();
@@ -595,6 +694,13 @@ bool RtlWifiNativeInterface::start(IOService *provider) {
         LOG("registerInfraEthernetInterface: 0x%x", r);
         return false;
     }
+    RtlNativeData *data = nullptr;
+    const IOReturn attached = fOwner->attachData(&RtlWifiNativeInterface::wake, this, &data);
+    if (attached != kIOReturnSuccess) {
+        LOG("RtlWifiDriver does not take data: 0x%x", attached);
+        return false;
+    }
+    fData = data;
     registerService(kIOServiceAsynchronous);
     setRunningState(false);
     return true;

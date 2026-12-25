@@ -17,6 +17,7 @@
 #include "RtlWifiLink.hpp"
 #include "RtlWifiAsyncRing.hpp"
 #include "RtlWifiNativeBridge.h"
+#include "RtlWifiNativeData.hpp"
 
 struct RtlReg32Val;
 struct RtlRfRegVal;
@@ -179,6 +180,13 @@ class RtlWifiDriver : public IOEthernetController {
     bool              fNativeEnabled = false;
     uint8_t  fTargetBssid[6];                    // macOS chooses the access point itself: join only this one
     uint8_t  fTargetChannel = 0;                 // its channel, 0 = any access point with the right name
+    // Joined for the native Wi-Fi kext: the data belongs to enX then, and en0 stays down
+    bool     forNative() const { return fTargetChannel != 0; }
+    RtlNativeData fNative;
+    UInt32   queuePacket(mbuf_t packet);
+    void     flushRx();
+    void     drainAir();
+    void     onAir(IOInterruptEventSource *, int) { drainAir(); }
     void     sendH2c(const rtl8188f::H2cCommand &cmd);
     void     txBeComplete(unsigned idx, IOReturn status);
     void     txHiComplete(unsigned idx, IOReturn status);
@@ -260,6 +268,7 @@ class RtlWifiDriver : public IOEthernetController {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
 
@@ -282,7 +291,9 @@ public:
     IOReturn nativeScan(RtlNativeBssList *out, uint32_t channelMask);
     IOReturn nativeMac(uint8_t *mac);
     IOReturn nativeJoin(RtlNativeJoin *join);
-    bool     nativeLinked() const { return fKeysUp && fTargetChannel != 0; }
+    IOReturn nativeAttach(RtlNativeData::Wake wake, void *host, RtlNativeData **data);
+    IOReturn nativeDetach();
+    bool     nativeLinked() const { return fKeysUp && forNative(); }
     IOReturn ucGetScanResults(RtlWifiScanList *out);
     IOReturn ucConnect(const RtlWifiConnectReq *req);
     IOReturn ucDisconnect();

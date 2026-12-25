@@ -15,9 +15,10 @@ normally and the settings pane receives the networks, after 18 to 20 s for all c
 had run for 13 minutes: a bad pointer in the kernel's own zone tables, cause unknown.
 0.2.0 adds joining, for open and WPA2 personal networks on 2.4 GHz. 0.2.1 joined a WPA2 network
 from System Settings on 2026-12-25 and the link stayed up. macOS picks the network and
-derives the key, RtlWifiDriver joins with it, and the data still goes through RtlWifiDriver's own interface (en0), under the adapter's own
-address: enX only gives itself a 169.254 address. From 0.3.0 on the chip uses enX's address while enX is on a network, which leaves en0
-without a connection until data moves through enX. That is not written yet, so do not install this state.
+derives the key, RtlWifiDriver joins with it, and up to 0.2.1 the data went through RtlWifiDriver's own interface (en0), under the adapter's own
+address: enX only gave itself a 169.254 address. From 0.3.0 on data moves through enX:
+the chip uses enX's address, and en0 stays down while enX is on a network. en0 has to be enabled all the same, because it keeps the
+receiver running. Tried on 2026-12-25: about 33 Mbps down and 21 Mbps up.
 
 - It uses Apple's private classes (IO80211Family, IOSkywalkFamily, corecapture). Their layout changes between
   macOS builds, so the kext is generated for the running build and refuses to start on any other.

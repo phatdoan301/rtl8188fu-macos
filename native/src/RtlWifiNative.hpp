@@ -1,7 +1,8 @@
-// Experimental: presents the RTL8188FU to macOS as a native Wi-Fi card. Scans and joins; data still goes through en0.
+// Experimental: presents the RTL8188FU to macOS as a native Wi-Fi card. Scans, joins and moves data.
 #pragma once
 #include "AppleWifi15.hpp"
 #include "WclFormat.hpp"
+#include "../../src/RtlWifiNativeData.hpp"
 #include <kern/thread_call.h>
 
 class RtlWifiNativeInterface;
@@ -53,6 +54,10 @@ public:
     void     quiesce();                 // no scan is started or reported from here on
     bool     poweredOn() const { return fPowerOn; }
     const uint8_t *mac() const { return fMac; }
+    IOReturn attachData(RtlNativeData::Wake wake, void *host, RtlNativeData **data) {
+        return fNub->callPlatformFunction(RTL_NATIVE_FN_ATTACH, true, reinterpret_cast<void *>(wake), host, data, nullptr);
+    }
+    void     detachData() { driver(RTL_NATIVE_FN_DETACH); }
     void     setStationMac(const uint8_t *mac) { memcpy(fStationMac, mac, 6); }
     const char    *country() const { return fCountry; }
 
@@ -109,6 +114,8 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    IOReturn enable(unsigned options) override;
+    IOReturn disable(unsigned options) override;
 
     IO80211Controller *getController() override { return fOwner; }
     void *getTxCompQueue() override { return fTxComp; }
@@ -149,11 +156,17 @@ private:
     enum { kHeadroom = 0x40, kQueueDepth = 128, kPoolPackets = 512, kPacketSize = 2048 };
     IOReturn unsupported(const char *name);
     static IOReturn stopGated(OSObject *me, void *provider, void *, void *, void *);
+    static IOReturn switchGated(OSObject *me, void *on, void *, void *, void *);
+    static void     wake(void *me, bool room);
+    static unsigned txSubmit(OSObject *me, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *packets, unsigned count, void *);
+    static unsigned rxFill(OSObject *me, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **packets, unsigned count, void *);
+    IOSkywalkPacket *copyIn(mbuf_t frame);
     bool     createQueues();
     void     finishStop(IOService *provider);
     void     releaseQueues();
 
     RtlWifiNative             *fOwner;
+    RtlNativeData             *fData;              // used on the work queue; null when not attached
     IOSkywalkPacketBufferPool *fTxPool, *fRxPool;
     IOEventSource             *fTxSub, *fTxComp, *fRxComp;
     uint32_t                   fQueued;            // sources added to the work queue
