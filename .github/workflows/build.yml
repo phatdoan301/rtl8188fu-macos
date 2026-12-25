@@ -19,6 +19,8 @@ jobs:
           /tmp/hosttest
           clang++ -std=c++14 -Wall -Wextra -Werror tests/nativetest.cpp -o /tmp/nativetest
           /tmp/nativetest
+          clang++ -std=c++14 -pthread -Wall -Wextra -Werror -fsanitize=thread tests/ringtest.cpp -o /tmp/ringtest
+          /tmp/ringtest
 
       - uses: actions/checkout@v4
         with:
