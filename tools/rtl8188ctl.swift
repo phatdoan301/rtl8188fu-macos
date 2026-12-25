@@ -49,6 +49,16 @@ case "disconnect":
     print("Disconnected.")
 case "native":
     // Starts the experimental RtlWifiNative.kext. Undone by a restart.
+    let running = IOServiceGetMatchingService(0, IOServiceMatching("RtlWifiNative"))
+    if running == 0 && geteuid() == 0 {
+        // After the adapter was unplugged, airportd keeps using its connection to the old card and cannot turn the new
+        // one on. launchd starts it again at once.
+        let kill = Process()
+        kill.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        kill.arguments = ["airportd"]
+        do { try kill.run(); kill.waitUntilExit() } catch { print("Could not restart airportd: \(error.localizedDescription)") }
+    }
+    IOObjectRelease(running)
     let kr = IOConnectCallStructMethod(conn, 6, nil, 0, nil, nil)
     switch kr {
     case KERN_SUCCESS:

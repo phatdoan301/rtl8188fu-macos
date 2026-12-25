@@ -20,11 +20,11 @@ address: enX only gave itself a 169.254 address. From 0.3.0 on data moves throug
 the chip uses enX's address, and en0 stays down while enX is on a network. en0 has to be enabled all the same, because it keeps the
 receiver running. Tried on 2026-12-25: about 33 Mbps down and 21 Mbps up.
 0.3.1 tells macOS the channel. Without it macOS saved neither the network nor its password. On a network, a scan returns to its channel after
-every other one, so that data keeps moving.
+every other one, so that data keeps moving. Sleep, changing the network and unplugging were tried on 2026-12-26.
 
 - It uses Apple's private classes (IO80211Family, IOSkywalkFamily, corecapture). Their layout changes between
   macOS builds, so the kext is generated for the running build and refuses to start on any other.
-- It does nothing at boot. `sudo rtl8188ctl native` starts it; a restart turns it off.
+- It does nothing at boot. `sudo rtl8188ctl native` starts it; a restart turns it off. After unplugging and plugging in the adapter, run it again.
 - A mistake in it can panic the Mac. Save your work first.
 
 ## Build and check
