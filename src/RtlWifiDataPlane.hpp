@@ -24,10 +24,17 @@ static constexpr uint32_t kRcrCbssidBcn      = (1u << 7);
 static constexpr uint8_t  kH2cMediaStatusRpt = 0x01;
 static constexpr uint8_t  kH2cKeepAlive      = 0x03;
 static constexpr uint8_t  kH2cMacidCfg       = 0x40;
+static constexpr uint8_t  kH2cRssiSetting    = 0x42;
 
 // Async USB Ring Sizing
 static constexpr uint32_t kTxBeRingSize      = 32;
 static constexpr uint32_t kTxHiRingSize      = 16;
+// Packets waiting in the driver. Together with the USB ring and the chip's buffer this is about 70 ms of
+// upload at 20 Mbps: enough to keep the link busy without a long delay for everything else.
+static constexpr uint32_t kTxUrgentQueue     = 64;
+static constexpr uint32_t kTxAckQueue        = 64;
+static constexpr uint32_t kTxBulkQueue       = 64;
+static constexpr uint32_t kTxBulkInflight    = 16;   // the rest of the BE ring is kept for urgent packets
 static constexpr uint32_t kTxBufSize         = 2048;
 static constexpr uint32_t kRxRingSize        = 16;
 static constexpr uint32_t kRxBufSize         = 16384;
@@ -37,8 +44,10 @@ static constexpr uint32_t kTxDescSize        = 40;
 static constexpr uint32_t kTxDw1SecCcmp      = 0x00C00000u;
 static constexpr uint32_t kTxDw2AggEnable    = (1u << 12);
 static constexpr uint32_t kTxDw2AggBreak     = (1u << 16);
-static constexpr uint32_t kTxDw2AmpduDensity = (5u << 20);
+static constexpr uint32_t kTxDw2DensityShift = 20;
 static constexpr uint32_t kTxDw3UseRate      = (1u << 8);
+static constexpr uint32_t kTxDw3HwRts        = (1u << 12) | (1u << 13);   // RTS_CTS_ENABLE | HW_RTS_ENABLE
+static constexpr uint32_t kTxDw4Rts24M       = (0x08u << 24);
 static constexpr uint32_t kTxDw4RetryLimitEn = (1u << 17);
 static constexpr uint32_t kTxDw4DataRateFbAll = (0x1Fu << 8); // TXDESC40_DATA_RATE_FB
 static constexpr uint32_t kTxDw8HwSeqEnable  = (1u << 15);
@@ -171,6 +180,9 @@ struct TxDescParams {
     bool     isMulticast;
     bool     isQosData;
     bool     allowAmpdu;
+    uint8_t  ampduDensity;  // minimum MPDU spacing the AP asks for
+    bool     swSeq;         // sequence number from the driver instead of the chip's own counter
+    uint16_t seq;
     bool     useDriverRate;
     uint8_t  driverRate;
     uint8_t  macId;
@@ -190,19 +202,22 @@ static inline void buildTxDesc40(uint8_t *d, const TxDescParams &p) {
 
     uint32_t dw2 = 0;
     if (p.allowAmpdu && p.isQosData && !p.isMulticast) {
-        dw2 |= kTxDw2AggEnable | kTxDw2AmpduDensity;
+        dw2 |= kTxDw2AggEnable | (static_cast<uint32_t>(p.ampduDensity & 7u) << kTxDw2DensityShift);
     } else {
         dw2 |= kTxDw2AggBreak;
     }
+    const bool aggregated = (dw2 & kTxDw2AggEnable) != 0;
     putLe32(d + 8, dw2);
 
     uint32_t dw3 = p.useDriverRate ? kTxDw3UseRate : 0u;
     uint32_t dw4 = p.useDriverRate
         ? (static_cast<uint32_t>(p.driverRate) | (12u << 18) | kTxDw4RetryLimitEn)
         : kTxDw4DataRateFbAll; // firmware picks the rate and may fall back through all of them
+    if (aggregated) { dw3 |= kTxDw3HwRts; dw4 |= kTxDw4Rts24M; }  // protects the long burst
     putLe32(d + 12, dw3);
     putLe32(d + 16, dw4);
-    putLe32(d + 32, kTxDw8HwSeqEnable);
+    if (p.swSeq) putLe32(d + 36, static_cast<uint32_t>(p.seq & 0x0FFFu) << 12);
+    else         putLe32(d + 32, kTxDw8HwSeqEnable);
     putLe16(d + 28, computeTxDescChecksum(d));
 }
 
@@ -309,27 +324,6 @@ static inline uint32_t splitAmsdu(const uint8_t *data, size_t len, AmsduSubframe
     return count;
 }
 
-// Decodes real hardware RSSI (dBm) from RTL8188FU 32-byte drvinfo PHY status block
-static inline int32_t extractPhyRssiDbm(const uint8_t *drvInfo, uint32_t drvInfoLen, uint32_t rxRate) {
-    if (!drvInfo || drvInfoLen < 16) return -65;
-    if (rxRate < 4) {
-        // CCK rate: AGC report in byte 1 (rtl8xxxu_rx_parse_phystats)
-        uint8_t agc = drvInfo[1];
-        uint8_t lna = static_cast<uint8_t>((agc >> 5) & 0x07u);
-        uint8_t vga = static_cast<uint8_t>(agc & 0x1Fu);
-        int32_t rssi = -36 - static_cast<int32_t>(lna * 8) - static_cast<int32_t>(vga * 2);
-        if (rssi < -100) rssi = -100;
-        if (rssi > -20)  rssi = -20;
-        return rssi;
-    } else {
-        // OFDM / HT rate: path A gain_trsw in byte 0
-        int32_t pwdb = static_cast<int32_t>(drvInfo[0] & 0x7Fu) - 110;
-        if (pwdb < -100) pwdb = -100;
-        if (pwdb > -20)  pwdb = -20;
-        return pwdb;
-    }
-}
-
 // Parses HT Operation IE (Tag 61) for secondary channel offset: +1 (HT40+), -1 (HT40-), 0 (HT20)
 static inline int8_t parseHtOpSecondaryOffset(const uint8_t *ies, uint16_t ieLen) {
     uint16_t p = 0;
@@ -349,34 +343,20 @@ static inline int8_t parseHtOpSecondaryOffset(const uint8_t *ies, uint16_t ieLen
     return 0;
 }
 
-// Builds 802.11n Block Ack ADDBA Request (Category=3, Action=0)
-static inline uint16_t buildAddbaRequest(uint8_t *out, size_t outCap,
-                                         const uint8_t apBssid[6], const uint8_t staMac[6],
-                                         uint8_t dialogToken, uint8_t tid, uint16_t bufSize = 64) {
-    if (!out || outCap < 33) return 0;
-    memset(out, 0, 33);
-    out[0] = 0xD0;
-    memcpy(out + 4,  apBssid, 6);
-    memcpy(out + 10, staMac,  6);
-    memcpy(out + 16, apBssid, 6);
-    out[24] = 0x03; out[25] = 0x00; out[26] = dialogToken;
-    uint16_t baParam = static_cast<uint16_t>(0x0002u | ((tid & 0x0Fu) << 2) | ((bufSize & 0x03FFu) << 6));
-    putLe16(out + 27, baParam);
-    return 33;
-}
-
 // ext holds message bytes 4..7 and is only written to the mailbox when hasExt is set
 struct H2cCommand { uint32_t cmd; uint32_t ext; bool hasExt; };
 
 // Block Ack action frames received from the AP (category 3)
 struct BaAction {
-    enum Kind : uint8_t { kNone, kAddbaRequest, kDelba } kind;
+    // kDelba ends the session for frames from the AP, kDelbaTx the one for our frames
+    enum Kind : uint8_t { kNone, kAddbaRequest, kAddbaResponse, kDelba, kDelbaTx } kind;
     uint8_t  token;
     uint8_t  tid;
     bool     immediate;
     uint16_t bufSize;
     uint16_t timeout;
     uint16_t startSeq;
+    uint16_t status;        // kAddbaResponse
 };
 
 static inline BaAction parseBaAction(const uint8_t *f, uint32_t n) {
@@ -391,12 +371,19 @@ static inline BaAction parseBaAction(const uint8_t *f, uint32_t n) {
         a.bufSize   = static_cast<uint16_t>(param >> 6);
         a.timeout   = getLe16(f + 29);
         a.startSeq  = static_cast<uint16_t>(getLe16(f + 31) >> 4);
+    } else if (f[25] == 1 && n >= 33) {
+        const uint16_t param = getLe16(f + 29);
+        a.kind      = BaAction::kAddbaResponse;
+        a.token     = f[26];
+        a.status    = getLe16(f + 27);
+        a.immediate = (param & 0x0002u) != 0;
+        a.tid       = static_cast<uint8_t>((param >> 2) & 0x0Fu);
+        a.bufSize   = static_cast<uint16_t>(param >> 6);
+        a.timeout   = getLe16(f + 31);
     } else if (f[25] == 2 && n >= 30) {
         const uint16_t param = getLe16(f + 26);
-        if (param & 0x0800u) {           // sent by the originator: ends the AP-to-us session
-            a.kind = BaAction::kDelba;
-            a.tid  = static_cast<uint8_t>(param >> 12);
-        }
+        a.kind = (param & 0x0800u) ? BaAction::kDelba : BaAction::kDelbaTx;   // initiator bit: sent by the originator
+        a.tid  = static_cast<uint8_t>(param >> 12);
     }
     return a;
 }
@@ -416,6 +403,63 @@ static inline uint16_t buildAddbaResponse(uint8_t *out, size_t outCap, const uin
     putLe16(out + 29, static_cast<uint16_t>(0x0002u | ((req.tid & 0x0Fu) << 2) | (buf << 6)));
     putLe16(out + 31, req.timeout);
     return 33;
+}
+
+static inline void writeBaActionHeader(uint8_t *out, const uint8_t apBssid[6], const uint8_t staMac[6], uint8_t action) {
+    out[0] = 0xD0;
+    memcpy(out + 4,  apBssid, 6);
+    memcpy(out + 10, staMac,  6);
+    memcpy(out + 16, apBssid, 6);
+    out[24] = 3; out[25] = action;
+}
+
+// Asks the AP for an immediate Block Ack session with 64 buffers for our frames of this TID
+static inline uint16_t buildAddbaRequest(uint8_t *out, size_t outCap, const uint8_t apBssid[6],
+                                         const uint8_t staMac[6], uint8_t token, uint8_t tid, uint16_t startSeq) {
+    if (!out || outCap < 33) return 0;
+    memset(out, 0, 33);
+    writeBaActionHeader(out, apBssid, staMac, 0);
+    out[26] = token;
+    putLe16(out + 27, static_cast<uint16_t>(0x0002u | ((tid & 0x0Fu) << 2) | (64u << 6)));
+    putLe16(out + 31, static_cast<uint16_t>((startSeq & 0x0FFFu) << 4));
+    return 33;
+}
+
+// Ends the session for our own frames
+static inline uint16_t buildDelba(uint8_t *out, size_t outCap, const uint8_t apBssid[6],
+                                  const uint8_t staMac[6], uint8_t tid, uint16_t reason) {
+    if (!out || outCap < 30) return 0;
+    memset(out, 0, 30);
+    writeBaActionHeader(out, apBssid, staMac, 2);
+    putLe16(out + 26, static_cast<uint16_t>(0x0800u | ((tid & 0x0Fu) << 12)));
+    putLe16(out + 28, reason);
+    return 30;
+}
+
+// What the AP can take in one aggregate, from its HT Capabilities
+struct AmpduLimits { bool ht; uint8_t density; uint32_t lenLimit; };
+
+static inline AmpduLimits parseAmpduLimits(const uint8_t *ies, uint16_t ieLen) {
+    AmpduLimits l{};
+    for (uint32_t p = 0; ies && p + 2u <= ieLen; p += 2u + ies[p + 1]) {
+        if (p + 2u + ies[p + 1] > ieLen) break;
+        if (ies[p] != 45 || ies[p + 1] != 26) continue;
+        const uint8_t params = ies[p + 4];
+        l.ht      = true;
+        l.density = static_cast<uint8_t>((params >> 2) & 7u);
+        // rtl8xxxu_set_ampdu_factor: one nibble per rate group
+        uint32_t cap = 1u << ((params & 3u) + 2u);
+        if (cap > 15) cap = 15;
+        static const uint8_t kDefault[4] = {0x41, 0xa8, 0x72, 0xb9};
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t hi = kDefault[i] >> 4, lo = kDefault[i] & 15u;
+            if (hi > cap) hi = cap;
+            if (lo > cap) lo = cap;
+            l.lenLimit |= ((hi << 4) | lo) << (8 * i);
+        }
+        break;
+    }
+    return l;
 }
 
 // Drops retransmissions of a frame that already arrived (its ACK was lost); same rule as mac80211
@@ -467,6 +511,34 @@ static inline RaConfig buildRaConfig(const uint8_t *ies, uint16_t ieLen) {
     return RaConfig{6, 0xFF5u, false}; // no rate elements seen: plain 802.11b/g
 }
 
+// Rates at which the chip may answer with ACK and Block Ack (rtl8xxxu_set_basic_rates): the AP's basic
+// rates plus 1, 6, 12 and 24 Mbps. Faster answers would not be reliable, and the AP then repeats the data.
+struct ResponseRates { uint32_t mask; uint8_t rtsRateSel; };
+
+static inline ResponseRates buildResponseRates(const uint8_t *ies, uint16_t ieLen) {
+    static const uint8_t kRates[12] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108}; // 500 kb/s units
+    uint32_t basic = 0, supported = 0, p = 0;
+    while (ies && p + 2u <= ieLen) {
+        const uint8_t tag = ies[p], len = ies[p + 1];
+        if (p + 2u + len > ieLen) break;
+        if (tag == 1 || tag == 50) {
+            for (uint8_t i = 0; i < len; ++i) {
+                const uint8_t v = ies[p + 2 + i];
+                for (uint8_t r = 0; r < 12; ++r) {
+                    if ((v & 0x7Fu) != kRates[r]) continue;
+                    supported |= 1u << r;
+                    if (v & 0x80u) basic |= 1u << r;
+                }
+            }
+        }
+        p += 2u + len;
+    }
+    if (!basic) basic = supported ? (supported & (~supported + 1u)) : 1u;  // none marked: the lowest one
+    ResponseRates out{(0xFFFF1u & 0x15Fu) | basic, 0};
+    for (uint32_t b = basic; b; b >>= 1) out.rtsRateSel++;
+    return out;
+}
+
 static inline H2cCommand buildH2cMediaStatus(bool connected, uint8_t macId = 0) {
     H2cCommand h{};
     h.cmd = static_cast<uint32_t>(kH2cMediaStatusRpt) |
@@ -482,6 +554,15 @@ static inline H2cCommand buildH2cRaMask(uint8_t macId, bool ht40, const RaConfig
             (static_cast<uint32_t>((ra.raid & 0x1Fu) | (ra.shortGi ? 0x80u : 0x00u)) << 16) |
             (static_cast<uint32_t>(ht40 ? 1u : 0u) << 24);
     h.ext = ra.mask;
+    h.hasExt = true;
+    return h;
+}
+
+// Signal of the AP for the firmware's rate control (rtl8xxxu_gen2_report_rssi)
+static inline H2cCommand buildH2cRssi(uint8_t macId, uint8_t rssi) {
+    H2cCommand h{};
+    h.cmd = static_cast<uint32_t>(kH2cRssiSetting) | (static_cast<uint32_t>(macId) << 8) |
+            (static_cast<uint32_t>(rssi) << 24);
     h.hasExt = true;
     return h;
 }

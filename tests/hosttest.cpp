@@ -7,6 +7,9 @@
 #include "../src/RtlWifiStability.hpp"
 #include "../src/RtlWifiCrypto.h"
 #include "../src/RtlWifiIqk.hpp"
+#include "../src/RtlWifiTxQueue.hpp"
+#include "../src/RtlWifiLink.hpp"
+#include <cstdlib>
 #include <map>
 
 // Simulated chip for the IQ calibration: plain registers plus programmable measurement results
@@ -119,9 +122,14 @@ int main() {
     assert(rtl8188f::shouldRoamToSibling(-82, -68));
     assert(!rtl8188f::shouldRoamToSibling(-65, -50));
 
-    uint8_t drvInfo[32]{}; drvInfo[0] = 55;
-    int32_t rssi = rtl8188f::extractPhyRssiDbm(drvInfo, 32, 12);
-    assert(rssi == -55);
+    uint8_t drvInfo[32]{}; drvInfo[4] = 110; drvInfo[9] = 0xF6;
+    auto ps = rtl8188f::parsePhyStatus(drvInfo, 32, 12);
+    assert(ps.hasRssi && ps.rssiDbm == -55 && ps.hasCfo && ps.cfoTail == -10);
+    drvInfo[5] = (5 << 5) | 11;                                             // CCK: LNA 5, VGA 11
+    ps = rtl8188f::parsePhyStatus(drvInfo, 32, 3);
+    assert(ps.hasRssi && ps.rssiDbm == -54 && !ps.hasCfo);
+    drvInfo[5] = 2 << 5;
+    assert(!rtl8188f::parsePhyStatus(drvInfo, 32, 3).hasRssi && !rtl8188f::parsePhyStatus(drvInfo, 8, 12).hasRssi);
 
     uint8_t htOpIe[] = { 61, 22, 6, 0x05, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 }; // HT40+
     assert(rtl8188f::parseHtOpSecondaryOffset(htOpIe, sizeof(htOpIe)) == +1);
@@ -285,6 +293,208 @@ int main() {
             if (r.rounds == 0) assert(f.writes == 0);
             if (r.ioErrors) assert(!r.applied && f.bb[0x0c80] == ref.bb[0x0c80] && f.bb[0x0c14] == ref.bb[0x0c14]);
             if (r.ioErrors && !sameOperatingState(f, ref)) { std::printf("not restored, failure at %d\n", at); assert(false); }
+        }
+    }
+
+    // 17. ACK rates: basic rates of the AP plus 1/6/12/24M, never 36M and above unless the AP demands it
+    {
+        const uint8_t bgn[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x12, 0x24, 0x48, 0x6c, 50, 4, 0x0c, 0x18, 0x30, 0x60};
+        auto rr = rtl8188f::buildResponseRates(bgn, sizeof(bgn));
+        assert(rr.mask == 0x15f && rr.rtsRateSel == 4);
+        const uint8_t gOnly[] = {1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+        rr = rtl8188f::buildResponseRates(gOnly, sizeof(gOnly));
+        assert(rr.mask == 0x151 && rr.rtsRateSel == 9);
+        const uint8_t none[] = {1, 2, 0x0c, 0x18};
+        rr = rtl8188f::buildResponseRates(none, sizeof(none));
+        assert(rr.mask == 0x151 && rr.rtsRateSel == 5);
+        assert(rtl8188f::buildResponseRates(nullptr, 0).mask == 0x151);
+        assert(rtl8188f::buildResponseRates(bgn, 5).mask == 0x151);        // truncated element
+    }
+
+    // 18. Which packets may pass bulk data
+    {
+        auto ip4 = [](uint8_t proto, uint16_t l4, uint8_t tos = 0) {
+            std::vector<uint8_t> f(14 + 20 + l4);
+            f[12] = 0x08; f[14] = 0x45; f[15] = tos;
+            f[16] = static_cast<uint8_t>((20 + l4) >> 8); f[17] = static_cast<uint8_t>(20 + l4); f[23] = proto;
+            if (proto == 6) f[46] = 0x50;
+            return f;
+        };
+        using C = rtl8188f::TxClass;
+        auto classify = [](const std::vector<uint8_t> &f) { return rtl8188f::classifyTx(f.data(), f.size() < 96 ? f.size() : 96); };
+        auto urgent = [&](const std::vector<uint8_t> &f) { return classify(f).cls == C::kUrgent; };
+        auto isAck  = [&](const std::vector<uint8_t> &f) { return classify(f).cls == C::kTcpAck; };
+        auto isBulk = [&](const std::vector<uint8_t> &f) { return classify(f).cls == C::kBulk; };
+        std::vector<uint8_t> a(42); a[12] = 0x08; a[13] = 0x06;
+        assert(urgent(a));
+        assert(urgent(ip4(1, 64)) && urgent(ip4(17, 100)) && !urgent(ip4(17, 1200)) && urgent(ip4(17, 1200, 0xb8)));
+        auto quic = ip4(17, 60); quic[36] = 443 >> 8; quic[37] = 443 & 0xff;
+        assert(!urgent(quic));
+        auto ack = ip4(6, 20); ack[47] = 0x10;
+        assert(isAck(ack));
+        auto other = ack; other[37] = 9;                                    // another port: another connection
+        assert(classify(ack).flow == classify(ack).flow && classify(ack).flow != classify(other).flow);
+        auto later = ack; later[45] = 77;                                   // newer ACK number: same connection
+        assert(classify(ack).flow == classify(later).flow);
+        ack[47] = 0x11; assert(isBulk(ack));                                // FIN must not pass data
+        ack[47] = 0x14; assert(isBulk(ack));                                // nor RST
+        ack[47] = 0x02; assert(urgent(ack));                                // SYN
+        ack[47] = 0x12; assert(urgent(ack));
+        assert(!urgent(ip4(6, 21)) && !urgent(ip4(6, 1400)));               // TCP data
+        auto frag = ip4(17, 100); frag[20] = 0x20;
+        assert(!urgent(frag));
+        std::vector<uint8_t> v6(14 + 40 + 20); v6[12] = 0x86; v6[13] = 0xdd; v6[14] = 0x60; v6[19] = 20; v6[20] = 6;
+        v6[66] = 0x50; v6[67] = 0x10;
+        assert(isAck(v6));
+        v6[20] = 58; assert(urgent(v6));
+        for (size_t n = 0; n < v6.size(); ++n) (void)rtl8188f::classifyTx(std::vector<uint8_t>(v6.begin(), v6.begin() + static_cast<long>(n)).data(), n);
+    }
+
+    // 19. Transmit queue: urgent, then acknowledgements, then bulk; bounded; nothing starves
+    {
+        using C = rtl8188f::TxClass;
+        using Q = rtl8188f::TxQueue<int, 16, 4, 4>;
+        const rtl8188f::TxClassify U{C::kUrgent, 0}, B{C::kBulk, 0};
+        auto A = [](uint32_t flow) { return rtl8188f::TxClassify{C::kTcpAck, flow}; };
+        auto drain = [](Q &q) { std::vector<int> o; int v; while (q.pop(v, false)) o.push_back(v); return o; };
+        int v = 0, ev = -1;
+        Q q;
+        for (int i = 0; i < 4; ++i) assert(q.push(100 + i, B, ev) == Q::Push::kQueued);
+        assert(q.push(104, B, ev) == Q::Push::kFull);
+        q.push(50, A(1), ev); q.push(1, U, ev); q.push(2, U, ev);
+        assert(q.pop(v, true) && v == 1 && q.pop(v, true) && v == 2 && !q.pop(v, true) && q.size() == 5);
+        assert((drain(q) == std::vector<int>{50, 100, 101, 102, 103}));
+
+        // Full acknowledgement queue: only an ACK with a newer one of the same connection is given up
+        q.push(10, A(1), ev); q.push(20, A(2), ev); q.push(21, A(2), ev); q.push(30, A(3), ev);
+        assert(q.push(22, A(2), ev) == Q::Push::kReplaced && ev == 20);
+        assert(q.push(11, A(1), ev) == Q::Push::kReplaced && ev == 10);
+        assert((drain(q) == std::vector<int>{21, 30, 22, 11}));
+        for (int f = 1; f <= 4; ++f) q.push(f, A(static_cast<uint32_t>(f)), ev);
+        assert(q.push(5, A(5), ev) == Q::Push::kReplaced && ev == 1);       // all different: the oldest
+        assert((drain(q) == std::vector<int>{2, 3, 4, 5}));
+
+        // Nobody starves
+        Q n;
+        for (int i = 0; i < 16; ++i) n.push(i, U, ev);
+        n.push(50, A(1), ev); n.push(51, A(1), ev); n.push(100, B, ev);
+        auto o = drain(n);
+        assert(o.size() == 19 && o[8] == 100);
+        assert(o[9] == 50);
+
+        // Download flood: twice as many ACKs as the link can send, plus a ping now and then
+        rtl8188f::TxQueue<int, 64, 64, 64> f;
+        using FQ = decltype(f);
+        int sent = 0, lost = 0, worst = 0, lastAck = 0;
+        for (int t = 0; t < 10000; ++t) {
+            for (int k = 0; k < 2; ++k) assert(f.push(1000000 + 2 * t + k, A(7), ev) != FQ::Push::kFull);
+            if (t % 200 == 0) { if (f.push(t, U, ev) == FQ::Push::kFull) ++lost; else ++sent; }
+            if (f.pop(v, false)) {
+                if (v < 1000000) { if (t - v > worst) worst = t - v; --sent; }
+                else { assert(v > lastAck); lastAck = v; }                  // ACKs stay in order
+            }
+        }
+        assert(lost == 0 && sent == 0 && worst <= 1);
+        assert(1000000 + 2 * 9999 + 1 - lastAck <= 2 * 64);                 // and are recent
+    }
+
+    // 20. Aggregated upload: frames, descriptor, negotiation
+    {
+        const uint8_t ap[6] = {1, 2, 3, 4, 5, 6}, me[6] = {7, 8, 9, 10, 11, 12};
+        uint8_t f[33];
+        assert(rtl8188f::buildAddbaRequest(f, sizeof(f), ap, me, 9, 0, 0xABC) == 33);
+        auto a = rtl8188f::parseBaAction(f, 33);
+        assert(a.kind == rtl8188f::BaAction::kAddbaRequest && a.token == 9 && a.tid == 0 && a.immediate);
+        assert(a.bufSize == 64 && a.startSeq == 0xABC && a.timeout == 0);
+        uint8_t r[33];
+        rtl8188f::buildAddbaResponse(r, sizeof(r), ap, me, a, true);
+        a = rtl8188f::parseBaAction(r, 33);
+        assert(a.kind == rtl8188f::BaAction::kAddbaResponse && a.token == 9 && a.status == 0 && a.bufSize == 64 && a.immediate);
+        assert(rtl8188f::parseBaAction(r, 32).kind == rtl8188f::BaAction::kNone);
+        assert(rtl8188f::buildDelba(f, sizeof(f), ap, me, 3, 39) == 30);
+        a = rtl8188f::parseBaAction(f, 30);
+        assert(a.kind == rtl8188f::BaAction::kDelba && a.tid == 3 && f[28] == 39);
+        f[27] &= 0xF7;                                                      // not from the originator
+        assert(rtl8188f::parseBaAction(f, 30).kind == rtl8188f::BaAction::kDelbaTx);
+
+        rtl8188f::TxDescParams p{};
+        uint8_t d[40];
+        p.frameLen = 1500; p.isQosData = p.allowAmpdu = p.swSeq = true; p.seq = 0xABC; p.ampduDensity = 4;
+        rtl8188f::buildTxDesc40(d, p);
+        assert(rtl8188f::getLe32(d + 8) == ((1u << 12) | (4u << 20)) && rtl8188f::getLe32(d + 12) == 0x3000u);
+        assert(rtl8188f::getLe32(d + 16) == 0x08001F00u && rtl8188f::getLe32(d + 32) == 0 && rtl8188f::getLe32(d + 36) == (0xABCu << 12));
+        p.allowAmpdu = false;
+        rtl8188f::buildTxDesc40(d, p);
+        assert(rtl8188f::getLe32(d + 8) == (1u << 16) && rtl8188f::getLe32(d + 12) == 0 && rtl8188f::getLe32(d + 36) == (0xABCu << 12));
+
+        uint8_t ht[28] = {45, 26, 0x2d, 0x1a, 0x13};
+        auto l = rtl8188f::parseAmpduLimits(ht, sizeof(ht));
+        assert(l.ht && l.density == 4 && l.lenLimit == 0xb972a841u);
+        ht[4] = 0;                                                          // 8 KB at most
+        assert(rtl8188f::parseAmpduLimits(ht, sizeof(ht)).lenLimit == 0x44424441u);
+        assert(!rtl8188f::parseAmpduLimits(ht, 27).ht);
+
+        using S = rtl8188f::TxBaSession;
+        S s;
+        assert(!s.wantsStart());
+        s.reset(true);
+        assert(s.wantsStart());
+        uint8_t t = s.begin();
+        assert(s.waiting() && !s.wantsStart());
+        assert(s.onResponse(static_cast<uint8_t>(t + 1), 0, 0, true, 64) == S::Result::kIgnored && s.waiting());
+        assert(s.onResponse(t, 0, 0, true, 64) == S::Result::kStarted && s.active());
+        assert(s.onResponse(t, 0, 0, true, 64) == S::Result::kIgnored && s.active());
+        s.stop();
+        assert(!s.active() && !s.wantsStart());
+        for (int i = 0; i < 5; ++i) s.tick();
+        assert(s.wantsStart());
+        t = s.begin();
+        assert(s.onResponse(t, 0, 37, true, 64) == S::Result::kRefused && !s.waiting() && !s.wantsStart());
+        for (int i = 0; i < 5; ++i) s.tick();
+        t = s.begin();
+        assert(s.onResponse(t, 0, 0, true, 8) == S::Result::kRefused);       // buffer too small; third failure
+        for (int i = 0; i < 29; ++i) s.tick();
+        assert(!s.wantsStart());
+        s.tick();
+        assert(s.wantsStart());
+        t = s.begin(); s.stop();                                            // timeout, then a late answer
+        assert(s.onResponse(t, 0, 0, true, 64) == S::Result::kIgnored);
+        s.reset(false); s.stop(); s.tick();
+        assert(!s.wantsStart());
+    }
+
+    // 21. Signal average, firmware report and frequency tracking
+    {
+        rtl8188f::SignalAverage avg;
+        assert(!avg.valid());
+        avg.add(-60);
+        assert(avg.valid() && avg.dbm() == -60 && avg.aboveFloor() == 40);
+        for (int i = 0; i < 100; ++i) avg.add(-40);
+        assert(avg.dbm() >= -41 && avg.dbm() <= -40);
+        auto h = rtl8188f::buildH2cRssi(0, 40);
+        assert(h.cmd == 0x28000042u && h.ext == 0 && h.hasExt);
+
+        // Same decisions as rtl8xxxu_track_cfo, kept here as the reference
+        rtl8188f::CfoTracker c;
+        std::srand(1);
+        for (int run = 0; run < 2000; ++run) {
+            int cap = std::rand() % 64; bool adjust = true, atc = true;
+            c.begin(static_cast<uint8_t>(cap));
+            assert(!c.update());                                            // no frame yet
+            const int span = 1 + std::rand() % 128;
+            for (int k = 0; k < 40; ++k) {
+                const int tail = std::rand() % (2 * span) - span;
+                const int avgKhz = ((tail * 3125) / 10) >> 7;
+                if (adjust) { if (std::abs(avgKhz) < 10) adjust = false; }
+                else if (std::abs(avgKhz) > 20) adjust = true;
+                if (adjust) {
+                    if (avgKhz > 10) cap++; else if (avgKhz < -10) cap--;
+                    cap = cap < 0 ? 0 : (cap > 63 ? 63 : cap);
+                    atc = std::abs(avgKhz) >= 80;
+                }
+                c.add(static_cast<int8_t>(tail));
+                assert(c.update() == adjust && c.capacitor() == cap && c.atc() == atc && !c.update());
+            }
         }
     }
 

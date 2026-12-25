@@ -13,6 +13,8 @@
 #include "RtlWifiShared.h"
 #include "RtlWifiDataPlane.hpp"
 #include "RtlWifiStability.hpp"
+#include "RtlWifiTxQueue.hpp"
+#include "RtlWifiLink.hpp"
 #include "RtlWifiAsyncRing.hpp"
 
 struct RtlReg32Val;
@@ -74,7 +76,7 @@ class RtlWifiDriver : public IOEthernetController {
     IOReturn txAuth(uint8_t channel, uint8_t rate, char tag);
     IOReturn txAssoc(uint8_t channel, uint8_t rate, char tag);
     IOReturn txData(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag);
-    IOReturn txDataSec(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag, uint32_t secType, bool bmc);
+    IOReturn txDataSec(const uint8_t *frame, uint16_t len, uint8_t rate, uint8_t channel, char tag, uint32_t secType, bool bmc, int32_t swSeq = -1);
     void     runDhcpTest(uint8_t channel);
     uint8_t  fRxLoops;
     bool     fStopOnOffer, fHaveOffer, fOfferProt, fOfferBcast;
@@ -91,6 +93,31 @@ class RtlWifiDriver : public IOEthernetController {
     IOBufferMemoryDescriptor *fRxMd[rtl8188f::kRxRingSize];
     RtlTxBeRing fTxBeRing;
     RtlTxHiRing fTxHiRing;
+    rtl8188f::TxQueue<mbuf_t, rtl8188f::kTxUrgentQueue, rtl8188f::kTxAckQueue, rtl8188f::kTxBulkQueue> fTxQueue;
+    bool     fTxPumping;
+    uint32_t fTxUrgentCount, fTxAckCount, fTxAcksReplaced, fTxUrgentDrops;
+    void     pumpTx();
+    void     sendPacket(mbuf_t packet);
+    void     flushTx();
+    void     applyResponseRates();
+    // Aggregated upload: the driver numbers all QoS data frames (TID 0) itself
+    uint16_t fTxSeq;
+    rtl8188f::TxBaSession fTxBa;
+    rtl8188f::AmpduLimits fAmpdu;
+    IOTimerEventSource *fTxBaTimer;
+    uint32_t fTxBaStarted, fTxBaFailed, fTxAmpduFrames;
+    void     applyAmpduLimits();
+    bool     mayTransmit();
+    void     stopTxBa(bool tellAp, uint16_t reason);
+    void     onTxBaTimer(IOTimerEventSource *sender);
+    // Signal strength and frequency offset of the AP, handled in the watchdog
+    rtl8188f::SignalAverage fSignal;
+    rtl8188f::CfoTracker    fCfo;
+    uint8_t  fCrystalCap;
+    bool     fAtcOn;
+    void     writeCrystalCap(uint8_t cap);
+    void     writeAtc(bool on);
+    void     trackLink();
     rtl8188f::RtlDigController fDig;
     rtl8188f::RtlLinkWatchdog fWatchdog;
     rtl8188f::RtlThermalTracker fThermal;
@@ -126,7 +153,6 @@ class RtlWifiDriver : public IOEthernetController {
     int8_t   fApSecOffset;
     uint32_t fAmsduSubframes;
     uint32_t fRoamCount;
-    volatile bool fTxStalled;
     uint8_t  fPendingGtk[320];
     uint16_t fPendingGtkLen;
     volatile bool fHavePendingGtk;
