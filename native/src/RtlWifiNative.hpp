@@ -178,4 +178,5 @@ private:
     uint32_t                   fQueued;            // sources added to the work queue
     volatile UInt32            fMisses;
     bool                       fStarted;           // the superclass has something to stop
+    CCLogStream               *fStopLog;           // kept from stop() to free(), see finishStop()
 };

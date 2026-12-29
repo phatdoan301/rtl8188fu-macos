@@ -722,7 +722,13 @@ IOReturn RtlWifiNativeInterface::stopGated(OSObject *owner, void *provider, void
 
 void RtlWifiNativeInterface::finishStop(IOService *provider) {
     releaseQueues();
-    if (fStarted) super::stop(provider);
+    if (fStarted) {
+        // IO80211SkywalkInterface::stop releases its log stream and then still logs to it. IOKit takes the stream's own
+        // service apart at the same time, and when that was done first the Mac panicked (2026-12-26). So hold on to it.
+        fStopLog = getLogger();
+        if (fStopLog) reinterpret_cast<OSObject *>(fStopLog)->retain();
+        super::stop(provider);
+    }
     fStarted = false;
 }
 
@@ -732,7 +738,9 @@ void RtlWifiNativeInterface::free() {
     releaseRef(fRxComp);
     releaseRef(fTxPool);
     releaseRef(fRxPool);
+    CCLogStream *log = fStopLog;
     super::free();
+    releaseRef(log);
 }
 
 // Everything macOS asks for and does not get is worth knowing: it is the to-do list for joining networks.
